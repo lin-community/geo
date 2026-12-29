@@ -175,3 +175,42 @@ fun TestWebMercatorAndGeohash(t: ^testing.Test) {
 	_ = t.AssertErr(GeohashDecode(""))
 	_ = t.AssertErr(GeohashDecode("ezs4a")) // 'a' is not in base32 geohash alphabet
 }
+
+@Test
+fun TestGeodesyNonFiniteAndHugeLongitudeBoundaries(t: ^testing.Test) {
+	let nan = 0.0 / 0.0
+	let posInf = 1.0 / 0.0
+	let negInf = -1.0 / 0.0
+
+	// O(1) NormalizeLon handles huge finite values cleanly without looping
+	t.Assert(math.Abs(NormalizeLon(360000000180.0) - -180.0) < 1e-6 || math.Abs(NormalizeLon(360000000180.0) - 180.0) < 1e-6)
+	t.Assert(math.Abs(NormalizeLon(-360000000090.0) - -90.0) < 1e-6)
+	t.Assert(math.IsNaN(NormalizeLon(nan)))
+	t.Assert(!math.IsFinite(NormalizeLon(posInf)))
+	t.Assert(math.IsNaN(NormalizeBearing(nan)))
+
+	// VincentyInverse & VincentyDirect reject NaN / Inf without hanging or fabricating finite values
+	let badInv = VincentyInverse(Coord.FromLonLat(nan, 0.0), Coord.FromLonLat(1.0, 1.0))
+	t.Assert(!badInv.converged)
+	t.Assert(math.IsNaN(badInv.distanceM))
+
+	let infInv = VincentyInverse(Coord.FromLonLat(posInf, 0.0), Coord.FromLonLat(negInf, 0.0))
+	t.Assert(!infInv.converged)
+	t.Assert(math.IsNaN(infInv.distanceM))
+
+	let badDir = VincentyDirect(Coord.FromLonLat(0.0, 0.0), nan, 1000.0)
+	t.Assert(!badDir.IsFinite())
+
+	let infDir = VincentyDirect(Coord.FromLonLat(0.0, 0.0), 45.0, posInf)
+	t.Assert(!infDir.IsFinite())
+
+	// Geohash rejects NaN/Inf coordinates
+	_ = t.AssertErr(GeohashEncode(Coord.FromLonLat(nan, 0.0), 5))
+	_ = t.AssertErr(GeohashEncode(Coord.FromLonLat(0.0, posInf), 5))
+
+	// Empty polygon & short ring area/length boundaries
+	t.Equal(SphericalPolygonArea(Polygon.Empty()), 0.0)
+	let emptyCoords: List[Coord] = []
+	t.Equal(SphericalRingArea(emptyCoords.AsSlice()), 0.0)
+	t.Equal(SphericalLineLength(LineString.New(emptyCoords)), 0.0)
+}

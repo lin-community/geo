@@ -35,11 +35,13 @@ pub fun NormalizeLon(lon: F64) -> F64 {
 	if !math.IsFinite(lon) {
 		return lon
 	}
-	var x = lon
-	for x > 180.0 {
-		x -= 360.0
+	if lon >= -180.0 && lon <= 180.0 {
+		return lon
 	}
-	for x < -180.0 {
+	var x = lon - math.Floor((lon + 180.0) / 360.0) * 360.0
+	if x > 180.0 {
+		x -= 360.0
+	} else if x < -180.0 {
 		x += 360.0
 	}
 	x
@@ -62,11 +64,16 @@ pub fun NormalizeBearing(deg: F64) -> F64 {
 }
 
 fun WrapDeltaRad(d: F64) -> F64 {
-	var x = d
-	for x > math.PI {
-		x -= math.TAU
+	if !math.IsFinite(d) {
+		return d
 	}
-	for x < -math.PI {
+	if d >= -math.PI && d <= math.PI {
+		return d
+	}
+	var x = d - math.Floor((d + math.PI) / math.TAU) * math.TAU
+	if x > math.PI {
+		x -= math.TAU
+	} else if x < -math.PI {
 		x += math.TAU
 	}
 	x
@@ -107,6 +114,15 @@ pub struct VincentyResult {
 /// Falls back cleanly to a meridional-radius antipodal geodesic approximation when points are
 /// nearly antipodal and classical Vincenty iteration does not converge.
 pub fun VincentyInverse(a: Coord, b: Coord) -> VincentyResult {
+	if !a.IsFinite() || !b.IsFinite() {
+		let nan = 0.0 / 0.0
+		return VincentyResult{
+			distanceM: nan
+			initialBearingDeg: nan
+			finalBearingDeg: nan
+			converged: false
+		}
+	}
 	let lat1 = DegToRad(math.Clamp(a.y, -90.0, 90.0))
 	let lat2 = DegToRad(math.Clamp(b.y, -90.0, 90.0))
 	let l = WrapDeltaRad(DegToRad(b.x - a.x))
@@ -264,6 +280,10 @@ pub fun DestinationPoint(origin: Coord, bearingDeg: F64, distanceM: F64) -> Coor
 
 /// Computes the WGS84 ellipsoidal destination coordinate (Vincenty direct formula).
 pub fun VincentyDirect(origin: Coord, bearingDeg: F64, distanceM: F64) -> Coord {
+	if !origin.IsFinite() || !math.IsFinite(bearingDeg) || !math.IsFinite(distanceM) {
+		let nan = 0.0 / 0.0
+		return Coord.FromLonLat(nan, nan)
+	}
 	if math.Abs(distanceM) < 1e-12 {
 		return origin
 	}

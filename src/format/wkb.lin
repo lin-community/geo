@@ -87,6 +87,7 @@ def WkbReader {
 		}
 		match opt {
 			.Some(raw) => {
+				// SAFETY: `U64` and `F64` are both 8-byte value primitives; every bit pattern is valid for `F64`.
 				let v = unsafe mem.BitCast[F64, U64](raw)
 				if !math.IsFinite(v) {
 					return .Err(GeoError.At(.InvalidCoordinate, self.pos, "non-finite IEEE-754 float in WKB"))
@@ -348,6 +349,7 @@ fun PushU64(var out: List[U8], v: U64, le: Bool) {
 }
 
 fun PushF64(var out: List[U8], v: F64, le: Bool) {
+	// SAFETY: `F64` and `U64` are both 8-byte value primitives; every bit pattern is valid for `U64`.
 	let raw = unsafe mem.BitCast[U64, F64](v)
 	PushU64(var out, raw, le)
 }
