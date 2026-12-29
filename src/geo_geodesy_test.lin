@@ -214,3 +214,104 @@ fun TestGeodesyNonFiniteAndHugeLongitudeBoundaries(t: ^testing.Test) {
 	t.Equal(SphericalRingArea(emptyCoords.AsSlice()), 0.0)
 	t.Equal(SphericalLineLength(LineString.New(emptyCoords)), 0.0)
 }
+
+fun RefGeohashEncodeBisect(coord: Coord, precision: I64) -> String {
+	let alphabet = "0123456789bcdefghjkmnpqrstuvwxyz"
+	var minLon = -180.0
+	var maxLon = 180.0
+	var minLat = -90.0
+	var maxLat = 90.0
+	var isLon = true
+	var bit: I64 = 0
+	var ch: I64 = 0
+	let sb = StringBuilder.WithCapacity(precision)
+	for sb.Len() < precision {
+		if isLon {
+			let mid = (minLon + maxLon) * 0.5
+			if coord.x >= mid {
+				ch = (ch << 1) | 1
+				minLon = mid
+			} else {
+				ch = ch << 1
+				maxLon = mid
+			}
+		} else {
+			let mid = (minLat + maxLat) * 0.5
+			if coord.y >= mid {
+				ch = (ch << 1) | 1
+				minLat = mid
+			} else {
+				ch = ch << 1
+				maxLat = mid
+			}
+		}
+		isLon = !isLon
+		bit += 1
+		if bit == 5 {
+			sb.AppendByte(alphabet.ByteAt(ch))
+			bit = 0
+			ch = 0
+		}
+	}
+	sb.Build()
+}
+
+@Test
+fun TestMortonGeohashMatchesBisectionAllPrecisions(t: ^testing.Test) {
+	// Boundary coordinates (poles, antimeridian, equator, exact midpoints)
+	let fixedPts: List[Coord] = [
+		Coord.FromLonLat(-180.0, -90.0),
+		Coord.FromLonLat(180.0, 90.0),
+		Coord.FromLonLat(-180.0, 90.0),
+		Coord.FromLonLat(180.0, -90.0),
+		Coord.FromLonLat(0.0, 0.0),
+		Coord.FromLonLat(-90.0, 45.0),
+		Coord.FromLonLat(90.0, -45.0),
+		Coord.FromLonLat(-0.1276, 51.5072),
+		Coord.FromLonLat(139.6917, 35.6895),
+		Coord.FromLonLat(-74.0060, 40.7128),
+	]
+	var i: I64 = 0
+	for i < fixedPts.Len() {
+		let pt = fixedPts[i]
+		var prec: I64 = 1
+		for prec <= 12 {
+			let got = t.AssertOk(GeohashEncode(pt, prec))
+			let want = RefGeohashEncodeBisect(pt, prec)
+			t.Equal(got, want)
+			let decoded = t.AssertOk(GeohashDecode(got))
+			t.Assert(decoded.bbox.Contains(pt))
+			t.Assert(math.Abs(decoded.center.x - pt.x) <= decoded.lonErr + 1e-12)
+			t.Assert(math.Abs(decoded.center.y - pt.y) <= decoded.latErr + 1e-12)
+			prec += 1
+		}
+		i += 1
+	}
+
+	// Uppercase decoding parity and invalid character rejection
+	let lowerBox = t.AssertOk(GeohashDecode("gcpvj0duq"))
+	let upperBox = t.AssertOk(GeohashDecode("GCPVJ0DUQ"))
+	t.Assert(lowerBox.center.ApproxEq(upperBox.center, 1e-15))
+	_ = t.AssertErr(GeohashDecode("gcpv!0"))
+	_ = t.AssertErr(GeohashDecode("gcpva0"))
+	_ = t.AssertErr(GeohashDecode(""))
+	_ = t.AssertErr(GeohashDecode("0123456789bcd"))
+
+	// Deterministic pseudo-random sweep across 120 global points x precisions 1..12
+	var state: U64 = 0xCAFEBABE12345678u64
+	var k: I64 = 0
+	for k < 120 {
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let u = (state >> 11u64) as F64 / 9007199254740992.0
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let v = (state >> 11u64) as F64 / 9007199254740992.0
+		let pt = Coord.FromLonLat(-180.0 + u * 360.0, -90.0 + v * 180.0)
+		let prec = k % 12 + 1
+		let got = t.AssertOk(GeohashEncode(pt, prec))
+		let want = RefGeohashEncodeBisect(pt, prec)
+		t.Equal(got, want)
+		let decoded = t.AssertOk(GeohashDecode(got))
+		t.Assert(decoded.bbox.Contains(pt))
+		k += 1
+	}
+}

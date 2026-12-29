@@ -1,0 +1,152 @@
+//! Performance benchmarks for `lin-community/geo` (geodesy, computational geometry, WKB, R-Tree).
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+fun MakeBenchRing(n: I64) -> List[Coord] {
+	let ring = List[Coord].WithCapacity(n + 1)
+	var i: I64 = 0
+	for i < n {
+		let ang = math.TAU * i as F64 / n as F64
+		let r = 10.0 + 2.0 * math.Sin(ang * 5.0)
+		ring.Push(Coord.New(r * math.Cos(ang), r * math.Sin(ang)))
+		i += 1
+	}
+	ring.Push(ring[0])
+	ring
+}
+
+fun MakeBenchRTree(n: I64) -> RTree[I64] {
+	let entries = List[RTreeEntry[I64]].WithCapacity(n)
+	var state: U64 = 0x9E3779B97F4A7C15u64
+	var i: I64 = 0
+	for i < n {
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let u = (state >> 11u64) as F64 / 9007199254740992.0
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let v = (state >> 11u64) as F64 / 9007199254740992.0
+		let lon = -120.0 + u * 240.0
+		let lat = -60.0 + v * 120.0
+		entries.Push(RTreeEntry[I64].FromPoint(Coord.FromLonLat(lon, lat), i))
+		i += 1
+	}
+	RTree[I64].BulkLoad(entries.AsSlice())
+}
+
+@Bench
+fun BenchGeoHaversine1000(b: ^testing.Bench) {
+	let london = Coord.FromLonLat(-0.1276, 51.5072)
+	let nyc = Coord.FromLonLat(-74.0060, 40.7128)
+	b.Iter { =>
+		var sum = 0.0
+		var i: I64 = 0
+		for i < 1000 {
+			let p = Coord.FromLonLat(nyc.x + i as F64 * 1e-4, nyc.y + i as F64 * 1e-4)
+			sum += HaversineDistance(london, p)
+			i += 1
+		}
+		b.Keep(sum)
+	}
+}
+
+@Bench
+fun BenchGeoVincentyInverse(b: ^testing.Bench) {
+	let london = Coord.FromLonLat(-0.1276, 51.5072)
+	let nyc = Coord.FromLonLat(-74.0060, 40.7128)
+	b.Iter { =>
+		let r = VincentyInverse(london, nyc)
+		b.Keep(r.distanceM)
+	}
+}
+
+@Bench
+fun BenchGeoGeohashEncodeDecode(b: ^testing.Bench) {
+	let c = Coord.FromLonLat(-0.1276, 51.5072)
+	b.Iter { =>
+		match GeohashEncode(c, 12) {
+			.Ok(h) => {
+				match GeohashDecode(h) {
+					.Ok(gbox) => b.Keep(gbox.center.x)
+					.Err(_) => b.Keep(0.0)
+				}
+			}
+			.Err(_) => b.Keep(0.0)
+		}
+	}
+}
+
+@Bench
+fun BenchGeoPointInPolygon256(b: ^testing.Bench) {
+	let ring = MakeBenchRing(256)
+	let poly = Polygon.New(ring)
+	let query = Coord.New(3.5, -2.25)
+	b.Iter { =>
+		let loc = PointInPolygon(query, poly)
+		b.Keep(loc == .Inside)
+	}
+}
+
+@Bench
+fun BenchGeoOrient2DExactCollinear(b: ^testing.Bench) {
+	let a = Coord.New(0.0, 0.0)
+	let p = Coord.New(1e12, 1e12)
+	let c = Coord.New(2e12, 2e12 + 1e-3)
+	b.Iter { =>
+		let d = Orient2D(a, p, c)
+		b.Keep(d)
+	}
+}
+
+@Bench
+fun BenchGeoRTreeBulkLoad2000(b: ^testing.Bench) {
+	let entries = List[RTreeEntry[I64]].WithCapacity(2000)
+	var state: U64 = 0x123456789ABCDEF0u64
+	var i: I64 = 0
+	for i < 2000 {
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let u = (state >> 11u64) as F64 / 9007199254740992.0
+		state = state * 6364136223846793005u64 + 1442695040888963407u64
+		let v = (state >> 11u64) as F64 / 9007199254740992.0
+		entries.Push(RTreeEntry[I64].FromPoint(Coord.FromLonLat(-120.0 + u * 240.0, -60.0 + v * 120.0), i))
+		i += 1
+	}
+	b.Iter { =>
+		let tree = RTree[I64].BulkLoad(entries.AsSlice())
+		b.Keep(tree.Len())
+	}
+}
+
+@Bench
+fun BenchGeoRTreeQueryBBox2000(b: ^testing.Bench) {
+	let tree = MakeBenchRTree(2000)
+	let q = BBox.New(-10.0, -10.0, 10.0, 10.0)
+	b.Iter { =>
+		let hits = tree.QueryBBox(q)
+		b.Keep(hits.Len())
+	}
+}
+
+@Bench
+fun BenchGeoRTreeNearestKGeodesic2000(b: ^testing.Bench) {
+	let tree = MakeBenchRTree(2000)
+	let target = Coord.FromLonLat(0.0, 51.5)
+	b.Iter { =>
+		let res = tree.NearestKGeodesic(target, 10)
+		b.Keep(res.Len())
+	}
+}
+
+@Bench
+fun BenchGeoWkbRoundTrip256(b: ^testing.Bench) {
+	let ring = MakeBenchRing(256)
+	let geom = Geometry.Polygon(Polygon.New(ring))
+	b.Iter { =>
+		let bytes = ToWkbLE(geom)
+		match ParseWkb(bytes.AsSlice()) {
+			.Ok(g) => b.Keep(!g.IsEmpty())
+			.Err(_) => b.Keep(false)
+		}
+	}
+}

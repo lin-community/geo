@@ -5,7 +5,7 @@
 import core.math
 import core.sort
 import geo.geom { BBox; Coord }
-import geo.geodesy { DegToRad; HaversineDistance; RadToDeg }
+import geo.geodesy { DegToRad; EARTH_MEAN_RADIUS_M; HaversineDistance; NormalizeLon; RadToDeg }
 
 const DEFAULT_MAX_ENTRIES: I64 = 16
 const MIN_CAPACITY: I64 = 4
@@ -73,15 +73,18 @@ def MinHeap {
 	fun Push(var self, item: HeapItem) {
 		self.items.Push(item)
 		var i = self.items.Len() - 1
+		let key = item.distKey
 		for i > 0 {
 			let parent = (i - 1) >> 1
-			if self.items[i].distKey < self.items[parent].distKey {
-				self.items.Swap(i, parent)
+			let pItem = self.items[parent]
+			if key < pItem.distKey {
+				self.items.Set(i, pItem)
 				i = parent
 			} else {
 				break
 			}
 		}
+		self.items.Set(i, item)
 	}
 
 	fun Pop(var self) -> ?HeapItem {
@@ -95,7 +98,7 @@ def MinHeap {
 			return .Some(top)
 		}
 		let last = self.items.Pop() ?? top
-		self.items.Set(0, last)
+		let lastKey = last.distKey
 		let len = self.items.Len()
 		var i: I64 = 0
 		for true {
@@ -104,17 +107,23 @@ def MinHeap {
 				break
 			}
 			var smallest = left
+			var smallItem = self.items[left]
 			let right = left + 1
-			if right < len && self.items[right].distKey < self.items[left].distKey {
-				smallest = right
+			if right < len {
+				let rItem = self.items[right]
+				if rItem.distKey < smallItem.distKey {
+					smallest = right
+					smallItem = rItem
+				}
 			}
-			if self.items[smallest].distKey < self.items[i].distKey {
-				self.items.Swap(i, smallest)
+			if smallItem.distKey < lastKey {
+				self.items.Set(i, smallItem)
 				i = smallest
 			} else {
 				break
 			}
 		}
+		self.items.Set(i, last)
 		.Some(top)
 	}
 }
@@ -157,57 +166,104 @@ fun CmpSortRefY(a: SortRef, b: SortRef) -> Ordering {
 	}
 }
 
-fun NormalizeLonDeltaDeg(d: F64) -> F64 {
-	var x = d
-	for x > 180.0 {
-		x -= 360.0
-	}
-	for x < -180.0 {
-		x += 360.0
-	}
-	x
+@Inline
+@NoGC
+fun HaversineHPre(lon1Deg: F64, lat1Rad: F64, cosLat1: F64, lon2Deg: F64, lat2Deg: F64) -> F64 {
+	let lat2 = DegToRad(lat2Deg)
+	let dLat = lat2 - lat1Rad
+	let dLon = DegToRad(NormalizeLon(lon2Deg - lon1Deg))
+	let sinHalfLat = math.Sin(dLat * 0.5)
+	let sinHalfLon = math.Sin(dLon * 0.5)
+	let h = sinHalfLat * sinHalfLat + cosLat1 * math.Cos(lat2) * sinHalfLon * sinHalfLon
+	math.Clamp(h, 0.0, 1.0)
 }
 
-/// Computes the exact minimum spherical Haversine distance in meters from `(lon, lat)` `target`
-/// to a geographic bounding box `[minLon, maxLon] x [minLat, maxLat]`.
-///
-/// Serves as an admissible lower bound for best-first geodesic k-NN and radius queries.
-pub fun GeodesicMinDistToBBox(target: Coord, bbox: BBox) -> F64 {
+@Inline
+@NoGC
+fun HaversineHToMeters(h: F64) -> F64 {
+	if h <= 0.0 {
+		return 0.0
+	}
+	if h >= 1.0 {
+		return EARTH_MEAN_RADIUS_M * math.PI
+	}
+	EARTH_MEAN_RADIUS_M * 2.0 * math.Atan2(math.Sqrt(h), math.Sqrt(1.0 - h))
+}
+
+@Inline
+@NoGC
+fun GeodesicMinHToBBoxPre(target: Coord, latRad: F64, sinLat: F64, cosLat: F64, bbox: BBox) -> F64 {
 	if bbox.IsEmpty() {
-		return 1e30
+		return 2.0
+	}
+	// Fast path for point entries: 1 h-value calculation (no Sqrt / Atan2).
+	if bbox.minX == bbox.maxX && bbox.minY == bbox.maxY {
+		if target.x == bbox.minX && target.y == bbox.minY {
+			return 0.0
+		}
+		return HaversineHPre(target.x, latRad, cosLat, bbox.minX, bbox.minY)
 	}
 	if bbox.Contains(target) {
 		return 0.0
 	}
 	let clampedLat = math.Clamp(target.y, bbox.minY, bbox.maxY)
 	if target.x >= bbox.minX && target.x <= bbox.maxX {
-		return HaversineDistance(target, Coord.FromLonLat(target.x, clampedLat))
+		let dLat = DegToRad(clampedLat) - latRad
+		let s = math.Sin(dLat * 0.5)
+		return math.Clamp(s * s, 0.0, 1.0)
 	}
 
 	// Pick the closer bounding meridian considering antimeridian wrap.
-	let dMin = math.Abs(NormalizeLonDeltaDeg(target.x - bbox.minX))
-	let dMax = math.Abs(NormalizeLonDeltaDeg(target.x - bbox.maxX))
+	let dMin = math.Abs(NormalizeLon(target.x - bbox.minX))
+	let dMax = math.Abs(NormalizeLon(target.x - bbox.maxX))
 	let closestLon = if dMin <= dMax { bbox.minX } else { bbox.maxX }
-	let dLonRad = DegToRad(NormalizeLonDeltaDeg(target.x - closestLon))
-	let latRad = DegToRad(math.Clamp(target.y, -90.0, 90.0))
+	let dLonRad = DegToRad(NormalizeLon(target.x - closestLon))
+	let sinHalfLon = math.Sin(dLonRad * 0.5)
+	let sinHalfLonSq = sinHalfLon * sinHalfLon
 
 	// Candidate latitudes along the closest meridian: endpoints + exact spherical critical point.
-	var best = HaversineDistance(target, Coord.FromLonLat(closestLon, bbox.minY))
-	let dTop = HaversineDistance(target, Coord.FromLonLat(closestLon, bbox.maxY))
-	if dTop < best {
-		best = dTop
+	let latMin = DegToRad(bbox.minY)
+	let sMin = math.Sin((latMin - latRad) * 0.5)
+	var best = math.Clamp(sMin * sMin + cosLat * math.Cos(latMin) * sinHalfLonSq, 0.0, 1.0)
+
+	let latMax = DegToRad(bbox.maxY)
+	let sMax = math.Sin((latMax - latRad) * 0.5)
+	let hTop = math.Clamp(sMax * sMax + cosLat * math.Cos(latMax) * sinHalfLonSq, 0.0, 1.0)
+	if hTop < best {
+		best = hTop
 	}
 	let cosDLon = math.Cos(dLonRad)
 	if cosDLon > 1e-12 {
-		let phiStarDeg = RadToDeg(math.Atan2(math.Sin(latRad), math.Cos(latRad) * cosDLon))
+		let phiStarRad = math.Atan2(sinLat, cosLat * cosDLon)
+		let phiStarDeg = RadToDeg(phiStarRad)
 		if phiStarDeg > bbox.minY && phiStarDeg < bbox.maxY {
-			let dMid = HaversineDistance(target, Coord.FromLonLat(closestLon, phiStarDeg))
-			if dMid < best {
-				best = dMid
+			let sMid = math.Sin((phiStarRad - latRad) * 0.5)
+			let hMid = math.Clamp(sMid * sMid + cosLat * math.Cos(phiStarRad) * sinHalfLonSq, 0.0, 1.0)
+			if hMid < best {
+				best = hMid
 			}
 		}
 	}
 	best
+}
+
+/// Computes the exact minimum spherical Haversine distance in meters from `(lon, lat)` `target`
+/// to a geographic bounding box `[minLon, maxLon] x [minLat, maxLat]`.
+///
+/// Serves as an admissible lower bound for best-first geodesic k-NN and radius queries.
+@NoGC
+pub fun GeodesicMinDistToBBox(target: Coord, bbox: BBox) -> F64 {
+	if bbox.IsEmpty() {
+		return 1e30
+	}
+	if bbox.minX == bbox.maxX && bbox.minY == bbox.maxY {
+		if target.x == bbox.minX && target.y == bbox.minY {
+			return 0.0
+		}
+		return HaversineDistance(target, Coord.FromLonLat(bbox.minX, bbox.minY))
+	}
+	let latRad = DegToRad(math.Clamp(target.y, -90.0, 90.0))
+	HaversineHToMeters(GeodesicMinHToBBoxPre(target, latRad, math.Sin(latRad), math.Cos(latRad), bbox))
 }
 
 fun SiftDownNearest[T](var list: List[NearestResult[T]], start: I64, end: I64) {
@@ -290,6 +346,8 @@ def[T] RTree[T] {
 		if n == 0 {
 			return tree
 		}
+		let estNodes = (n + tree.maxEntries - 1) / tree.maxEntries + n / (tree.maxEntries * tree.maxEntries) + 4
+		tree.nodes = List[RTreeNode].WithCapacity(estNodes)
 		tree.entries = List[RTreeEntry[T]].WithCapacity(n)
 		var refs = List[SortRef].WithCapacity(n)
 		var i: I64 = 0
@@ -500,7 +558,7 @@ def[T] RTree[T] {
 				splitSibling = self.SplitNodeQuadratic(nid)
 			} else {
 				var node = self.nodes[nid]
-				node.bbox = self.RecomputeNodeBBox(node.isLeaf, node.children.AsSlice())
+				node.bbox = node.bbox.Expand(bbox)
 				self.nodes.Set(nid, node)
 			}
 			p -= 1
@@ -644,17 +702,36 @@ def[T] RTree[T] {
 
 	/// Queries all entries whose bounding boxes intersect `query`.
 	pub fun QueryBBoxEntries(self, query: BBox) -> List[RTreeEntry[T]] {
-		var results: List[RTreeEntry[T]] = []
-		if self.root < 0 || query.IsEmpty() {
-			return results
+		if self.root < 0 || query.IsEmpty() || !self.nodes[self.root].bbox.Intersects(query) {
+			return []
 		}
-		if !self.nodes[self.root].bbox.Intersects(query) {
-			return results
-		}
-		var stack = List[I64].WithCapacity(32)
-		stack.Push(self.root)
-		for stack.Len() > 0 {
-			let nid = stack.Pop() ?? -1
+		var results = List[RTreeEntry[T]].WithCapacity(16)
+		var stk: Array[I64, 64] = Array.Zero()
+		var sp: I64 = 1
+		stk[0] = self.root
+		var overflow: ?List[I64] = .None
+		for true {
+			var nid: I64 = -1
+			match overflow {
+				.Some(ov) => {
+					if ov.Len() > 0 {
+						nid = ov.Pop() ?? -1
+					} else if sp > 0 {
+						sp -= 1
+						nid = stk[sp]
+					} else {
+						break
+					}
+				}
+				.None => {
+					if sp > 0 {
+						sp -= 1
+						nid = stk[sp]
+					} else {
+						break
+					}
+				}
+			}
 			if nid < 0 {
 				continue
 			}
@@ -673,7 +750,19 @@ def[T] RTree[T] {
 				for i < node.children.Len() {
 					let cid = node.children[i]
 					if self.nodes[cid].bbox.Intersects(query) {
-						stack.Push(cid)
+						if sp < 64 {
+							stk[sp] = cid
+							sp += 1
+						} else {
+							match overflow {
+								.Some(ov) => ov.Push(cid)
+								.None => {
+									var ov = List[I64].WithCapacity(32)
+									ov.Push(cid)
+									overflow = .Some(ov)
+								}
+							}
+						}
 					}
 					i += 1
 				}
@@ -684,12 +773,71 @@ def[T] RTree[T] {
 
 	/// Queries all payloads whose bounding boxes intersect `query`.
 	pub fun QueryBBox(self, query: BBox) -> List[T] {
-		let matched = self.QueryBBoxEntries(query)
-		var out = List[T].WithCapacity(matched.Len())
-		var i: I64 = 0
-		for i < matched.Len() {
-			out.Push(matched[i].item)
-			i += 1
+		if self.root < 0 || query.IsEmpty() || !self.nodes[self.root].bbox.Intersects(query) {
+			return []
+		}
+		var out = List[T].WithCapacity(16)
+		var stk: Array[I64, 64] = Array.Zero()
+		var sp: I64 = 1
+		stk[0] = self.root
+		var overflow: ?List[I64] = .None
+		for true {
+			var nid: I64 = -1
+			match overflow {
+				.Some(ov) => {
+					if ov.Len() > 0 {
+						nid = ov.Pop() ?? -1
+					} else if sp > 0 {
+						sp -= 1
+						nid = stk[sp]
+					} else {
+						break
+					}
+				}
+				.None => {
+					if sp > 0 {
+						sp -= 1
+						nid = stk[sp]
+					} else {
+						break
+					}
+				}
+			}
+			if nid < 0 {
+				continue
+			}
+			let node = self.nodes[nid]
+			if node.isLeaf {
+				var i: I64 = 0
+				for i < node.children.Len() {
+					let entry = self.entries[node.children[i]]
+					if entry.bbox.Intersects(query) {
+						out.Push(entry.item)
+					}
+					i += 1
+				}
+			} else {
+				var i: I64 = 0
+				for i < node.children.Len() {
+					let cid = node.children[i]
+					if self.nodes[cid].bbox.Intersects(query) {
+						if sp < 64 {
+							stk[sp] = cid
+							sp += 1
+						} else {
+							match overflow {
+								.Some(ov) => ov.Push(cid)
+								.None => {
+									var ov = List[I64].WithCapacity(32)
+									ov.Push(cid)
+									overflow = .Some(ov)
+								}
+							}
+						}
+					}
+					i += 1
+				}
+			}
 		}
 		out
 	}
@@ -745,13 +893,17 @@ def[T] RTree[T] {
 	/// Finds up to `k` nearest entries to geographic `(lon, lat)` `target` using exact
 	/// spherical geodesic lower bounds in meters, ordered by ascending Haversine distance.
 	pub fun NearestKGeodesic(self, target: Coord, k: I64) -> List[NearestResult[T]] {
-		var results: List[NearestResult[T]] = []
 		if self.root < 0 || k <= 0 {
-			return results
+			return []
 		}
+		var results = List[NearestResult[T]].WithCapacity(k)
+		let latRad = DegToRad(math.Clamp(target.y, -90.0, 90.0))
+		let sinLat = math.Sin(latRad)
+		let cosLat = math.Cos(latRad)
 		var heap = MinHeap.New(64)
-		let rootDist = GeodesicMinDistToBBox(target, self.nodes[self.root].bbox)
-		heap.Push(HeapItem{ distKey: rootDist; isEntry: false; idx: self.root })
+		// Order the min-heap by exact monotonic Haversine h in [0, 1]; convert to meters only for top-k hits.
+		let rootH = GeodesicMinHToBBoxPre(target, latRad, sinLat, cosLat, self.nodes[self.root].bbox)
+		heap.Push(HeapItem{ distKey: rootH; isEntry: false; idx: self.root })
 
 		for heap.Len() > 0 && results.Len() < k {
 			let top = match heap.Pop() {
@@ -760,11 +912,12 @@ def[T] RTree[T] {
 			}
 			if top.isEntry {
 				let entry = self.entries[top.idx]
+				let d = HaversineHToMeters(top.distKey)
 				results.Push(NearestResult[T]{
 					item: entry.item
 					bbox: entry.bbox
-					distSq: top.distKey * top.distKey
-					dist: top.distKey
+					distSq: d * d
+					dist: d
 				})
 			} else {
 				let node = self.nodes[top.idx]
@@ -772,16 +925,16 @@ def[T] RTree[T] {
 					var i: I64 = 0
 					for i < node.children.Len() {
 						let eid = node.children[i]
-						let d = GeodesicMinDistToBBox(target, self.entries[eid].bbox)
-						heap.Push(HeapItem{ distKey: d; isEntry: true; idx: eid })
+						let h = GeodesicMinHToBBoxPre(target, latRad, sinLat, cosLat, self.entries[eid].bbox)
+						heap.Push(HeapItem{ distKey: h; isEntry: true; idx: eid })
 						i += 1
 					}
 				} else {
 					var i: I64 = 0
 					for i < node.children.Len() {
 						let cid = node.children[i]
-						let d = GeodesicMinDistToBBox(target, self.nodes[cid].bbox)
-						heap.Push(HeapItem{ distKey: d; isEntry: false; idx: cid })
+						let h = GeodesicMinHToBBoxPre(target, latRad, sinLat, cosLat, self.nodes[cid].bbox)
+						heap.Push(HeapItem{ distKey: h; isEntry: false; idx: cid })
 						i += 1
 					}
 				}
@@ -792,18 +945,40 @@ def[T] RTree[T] {
 
 	/// Finds all entries within Euclidean distance `<= radius` from `center`, sorted by ascending distance.
 	pub fun WithinRadius(self, center: Coord, radius: F64) -> List[NearestResult[T]] {
-		var results: List[NearestResult[T]] = []
 		if self.root < 0 || radius < 0.0 {
-			return results
+			return []
 		}
 		let rSq = radius * radius
 		if self.nodes[self.root].bbox.MinDistSq(center) > rSq {
-			return results
+			return []
 		}
-		var stack = List[I64].WithCapacity(32)
-		stack.Push(self.root)
-		for stack.Len() > 0 {
-			let nid = stack.Pop() ?? -1
+		var results = List[NearestResult[T]].WithCapacity(16)
+		var stk: Array[I64, 64] = Array.Zero()
+		var sp: I64 = 1
+		stk[0] = self.root
+		var overflow: ?List[I64] = .None
+		for true {
+			var nid: I64 = -1
+			match overflow {
+				.Some(ov) => {
+					if ov.Len() > 0 {
+						nid = ov.Pop() ?? -1
+					} else if sp > 0 {
+						sp -= 1
+						nid = stk[sp]
+					} else {
+						break
+					}
+				}
+				.None => {
+					if sp > 0 {
+						sp -= 1
+						nid = stk[sp]
+					} else {
+						break
+					}
+				}
+			}
 			if nid < 0 {
 				continue
 			}
@@ -828,7 +1003,19 @@ def[T] RTree[T] {
 				for i < node.children.Len() {
 					let cid = node.children[i]
 					if self.nodes[cid].bbox.MinDistSq(center) <= rSq {
-						stack.Push(cid)
+						if sp < 64 {
+							stk[sp] = cid
+							sp += 1
+						} else {
+							match overflow {
+								.Some(ov) => ov.Push(cid)
+								.None => {
+									var ov = List[I64].WithCapacity(32)
+									ov.Push(cid)
+									overflow = .Some(ov)
+								}
+							}
+						}
 					}
 					i += 1
 				}
@@ -841,17 +1028,49 @@ def[T] RTree[T] {
 	/// Finds all entries within geodesic distance `<= radiusMeters` from `(lon, lat)` `center`,
 	/// sorted by ascending Haversine distance in meters.
 	pub fun WithinRadiusGeodesic(self, center: Coord, radiusMeters: F64) -> List[NearestResult[T]] {
-		var results: List[NearestResult[T]] = []
 		if self.root < 0 || radiusMeters < 0.0 {
-			return results
+			return []
 		}
-		if GeodesicMinDistToBBox(center, self.nodes[self.root].bbox) > radiusMeters {
-			return results
+		let maxAng = radiusMeters / EARTH_MEAN_RADIUS_M
+		let maxH = if maxAng >= math.PI {
+			1.0
+		} else {
+			let s = math.Sin(maxAng * 0.5)
+			math.Clamp(s * s + 1e-12, 0.0, 1.0)
 		}
-		var stack = List[I64].WithCapacity(32)
-		stack.Push(self.root)
-		for stack.Len() > 0 {
-			let nid = stack.Pop() ?? -1
+		let latRad = DegToRad(math.Clamp(center.y, -90.0, 90.0))
+		let sinLat = math.Sin(latRad)
+		let cosLat = math.Cos(latRad)
+		if GeodesicMinHToBBoxPre(center, latRad, sinLat, cosLat, self.nodes[self.root].bbox) > maxH {
+			return []
+		}
+		var results = List[NearestResult[T]].WithCapacity(16)
+		var stk: Array[I64, 64] = Array.Zero()
+		var sp: I64 = 1
+		stk[0] = self.root
+		var overflow: ?List[I64] = .None
+		for true {
+			var nid: I64 = -1
+			match overflow {
+				.Some(ov) => {
+					if ov.Len() > 0 {
+						nid = ov.Pop() ?? -1
+					} else if sp > 0 {
+						sp -= 1
+						nid = stk[sp]
+					} else {
+						break
+					}
+				}
+				.None => {
+					if sp > 0 {
+						sp -= 1
+						nid = stk[sp]
+					} else {
+						break
+					}
+				}
+			}
 			if nid < 0 {
 				continue
 			}
@@ -860,14 +1079,17 @@ def[T] RTree[T] {
 				var i: I64 = 0
 				for i < node.children.Len() {
 					let entry = self.entries[node.children[i]]
-					let d = GeodesicMinDistToBBox(center, entry.bbox)
-					if d <= radiusMeters {
-						results.Push(NearestResult[T]{
-							item: entry.item
-							bbox: entry.bbox
-							distSq: d * d
-							dist: d
-						})
+					let h = GeodesicMinHToBBoxPre(center, latRad, sinLat, cosLat, entry.bbox)
+					if h <= maxH {
+						let d = HaversineHToMeters(h)
+						if d <= radiusMeters {
+							results.Push(NearestResult[T]{
+								item: entry.item
+								bbox: entry.bbox
+								distSq: d * d
+								dist: d
+							})
+						}
 					}
 					i += 1
 				}
@@ -875,8 +1097,20 @@ def[T] RTree[T] {
 				var i: I64 = 0
 				for i < node.children.Len() {
 					let cid = node.children[i]
-					if GeodesicMinDistToBBox(center, self.nodes[cid].bbox) <= radiusMeters {
-						stack.Push(cid)
+					if GeodesicMinHToBBoxPre(center, latRad, sinLat, cosLat, self.nodes[cid].bbox) <= maxH {
+						if sp < 64 {
+							stk[sp] = cid
+							sp += 1
+						} else {
+							match overflow {
+								.Some(ov) => ov.Push(cid)
+								.None => {
+									var ov = List[I64].WithCapacity(32)
+									ov.Push(cid)
+									overflow = .Some(ov)
+								}
+							}
+						}
 					}
 					i += 1
 				}

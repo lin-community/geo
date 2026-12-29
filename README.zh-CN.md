@@ -63,14 +63,29 @@ fun main() {
 | `geo.format` | WKT、RFC 7946 GeoJSON、ISO/OGC WKB（LE / BE / Hex） |
 | `geo.index` | STR 批量加载 `RTree[T]`、动态插入、窗口查询、最优优先 k-NN、欧氏与球面半径检索 |
 
-## 本地校验
+## 本地校验与基准
 
 ```bash
 lin fmt --check .
 lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
 lin test --no-cache --race -v .
+lin bench --opt speed --samples 5 --time 300ms .
 ```
+
+Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`--opt speed --samples 5 --time 300ms`）`0.1.1` 与 `0.1.2`（栈上原地 Shewchuk 精确展开、Morton 位交错 Geohash、包围盒前置精确点在多边形判定、精确预分配缓冲 WKB、单调 Haversine `h` 键 R-Tree 球面 k-NN、`@Inline @NoGC` 基础原语）前后对比：
+
+| 基准项 | `0.1.1` 中位数（分配） | `0.1.2` 中位数（分配） | 提速 |
+| --- | --- | --- | --- |
+| `BenchGeoOrient2DExactCollinear` | `1.9 us`（`590 B / 16a`） | **`235.1 ns`**（**`0 B / 0a`**） | **8.08x**（`16 -> 0` 分配） |
+| `BenchGeoWkbRoundTrip256` | `61.5 us`（`20.1 KB / 12a`） | **`11.6 us`**（**`8.2 KB / 5a`**） | **5.30x**（堆分配减少 `2.45x`） |
+| `BenchGeoPointInPolygon256` | `2.9 us`（`0 B / 0a`） | **`978.9 ns`**（**`0 B / 0a`**） | **2.96x** |
+| `BenchGeoRTreeNearestKGeodesic2000` | `42.0 us`（`7.1 KB / 7a`） | **`17.6 us`**（**`6.2 KB / 5a`**） | **2.39x** |
+| `BenchGeoGeohashEncodeDecode` | `611.9 ns`（`32 B / 1a`） | **`267.7 ns`**（**`16 B / 1a`**） | **2.29x**（堆分配减少 `2.0x`） |
+| `BenchGeoRTreeQueryBBox2000` | `3.0 us`（`5.7 KB / 10a`） | **`1.5 us`**（**`944 B / 4a`**） | **2.00x**（堆分配减少 `6.0x`） |
+| `BenchGeoVincentyInverse` | `966.3 ns`（`0 B / 0a`） | **`822.3 ns`**（**`0 B / 0a`**） | **1.18x** |
+| `BenchGeoRTreeBulkLoad2000` | `1.1 ms`（`178.5 KB / 291a`） | **`1.1 ms`**（**`160.1 KB / 286a`**） | 堆分配减少 `1.11x` |
+| `BenchGeoHaversine1000` | `169.1 us`（`0 B / 0a`） | **`170.2 us`**（**`0 B / 0a`**） | `core.math` 三角函数主导 |
 
 ## 许可证
 

@@ -8,7 +8,22 @@ pub const MERCATOR_MAX_LAT: F64 = 85.05112877980659
 /// Half-circumference of the WGS84 equator in meters (`pi * 6378137.0`).
 pub const MERCATOR_ORIGIN_SHIFT: F64 = 20037508.342789244
 
-const GEOHASH_BASE32: String = "0123456789bcdefghjkmnpqrstuvwxyz"
+const GEOHASH_BASE32_BYTES: Array[U8, 32] = [
+	b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'b', b'c', b'd', b'e', b'f', b'g',
+	b'h', b'j', b'k', b'm', b'n', b'p', b'q', b'r', b's', b't', b'u', b'v', b'w', b'x', b'y', b'z',
+]
+
+// O(1) ASCII -> 5-bit Geohash base32 lookup table (-1 for invalid; accepts both lower and upper case).
+const GEOHASH_DEC_LUT: Array[I8, 128] = [
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	0i8, 1i8, 2i8, 3i8, 4i8, 5i8, 6i8, 7i8, 8i8, 9i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, 10i8, 11i8, 12i8, 13i8, 14i8, 15i8, 16i8, -1i8, 17i8, 18i8, -1i8, 19i8, 20i8, -1i8, 21i8,
+	22i8, 23i8, 24i8, 25i8, 26i8, 27i8, 28i8, 29i8, 30i8, 31i8, -1i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+	-1i8, 10i8, 11i8, 12i8, 13i8, 14i8, 15i8, 16i8, -1i8, 17i8, 18i8, -1i8, 19i8, 20i8, -1i8, 21i8,
+	22i8, 23i8, 24i8, 25i8, 26i8, 27i8, 28i8, 29i8, 30i8, 31i8, -1i8, -1i8, -1i8, -1i8, -1i8,
+]
 
 /// Projects a WGS84 `(lon, lat)` coordinate (`EPSG:4326`) to Web Mercator `(x, y)` meters (`EPSG:3857`).
 /// Latitude is clamped to `[-MERCATOR_MAX_LAT, MERCATOR_MAX_LAT]` to avoid infinite projection at the poles.
@@ -80,16 +95,37 @@ pub struct GeohashNeighborsResult {
 	pub northWest: String
 }
 
+@Inline
+@NoGC
 fun GeohashCharValue(b: U8) -> I64 {
-	let c = if b >= b'A' && b <= b'Z' { b + 32u8 } else { b }
-	var i: I64 = 0
-	for i < 32 {
-		if GEOHASH_BASE32.ByteAt(i) == c {
-			return i
-		}
-		i += 1
+	if b >= 128u8 {
+		return -1
 	}
-	-1
+	GEOHASH_DEC_LUT[b as I64] as I64
+}
+
+/// Spreads the lower 30 bits of `x` into even bit positions (0, 2, 4, ..., 58) for Morton interleaving.
+@Inline
+@NoGC
+fun SpreadBits30(x: U64) -> U64 {
+	var v = x & 0x3FFFFFFFu64
+	v = (v | (v << 16u64)) & 0x0000FFFF0000FFFFu64
+	v = (v | (v << 8u64)) & 0x00FF00FF00FF00FFu64
+	v = (v | (v << 4u64)) & 0x0F0F0F0F0F0F0F0Fu64
+	v = (v | (v << 2u64)) & 0x3333333333333333u64
+	(v | (v << 1u64)) & 0x5555555555555555u64
+}
+
+/// Compacts even bit positions (0, 2, 4, ..., 58) of `x` into the lower 30 bits.
+@Inline
+@NoGC
+fun CompactBits30(x: U64) -> U64 {
+	var v = x & 0x5555555555555555u64
+	v = (v | (v >> 1u64)) & 0x3333333333333333u64
+	v = (v | (v >> 2u64)) & 0x0F0F0F0F0F0F0F0Fu64
+	v = (v | (v >> 4u64)) & 0x00FF00FF00FF00FFu64
+	v = (v | (v >> 8u64)) & 0x0000FFFF0000FFFFu64
+	(v | (v >> 16u64)) & 0x3FFFFFFFu64
 }
 
 /// Encodes a WGS84 `(lon, lat)` coordinate into a Geohash string of length `precision` (`1..=12`).
@@ -101,44 +137,69 @@ pub fun GeohashEncode(coord: Coord, precision: I64) -> String ! GeoError {
 		return .Err(GeoError.New(.InvalidCoordinate, "geohash coordinate out of [-180,180] x [-90,90]"))
 	}
 
-	var minLon = -180.0
-	var maxLon = 180.0
-	var minLat = -90.0
-	var maxLat = 90.0
-	var isLon = true
-	var bit: I64 = 0
-	var ch: I64 = 0
+	let totalBits = precision * 5
+	let lonBits = (totalBits + 1) >> 1
+	let latBits = totalBits >> 1
+	let lonScale = (1u64 << (lonBits as U64)) as F64
+	let latScale = (1u64 << (latBits as U64)) as F64
+	let maxLonIdx = (1u64 << (lonBits as U64)) - 1u64
+	let maxLatIdx = (1u64 << (latBits as U64)) - 1u64
 
-	let sb = StringBuilder.WithCapacity(precision)
-	for sb.Len() < precision {
-		if isLon {
-			let mid = (minLon + maxLon) * 0.5
-			if coord.x >= mid {
-				ch = (ch << 1) | 1
-				minLon = mid
-			} else {
-				ch = ch << 1
-				maxLon = mid
-			}
+	let lonStep = 360.0 / lonScale
+	let latStep = 180.0 / latScale
+	var lonQ = if coord.x >= 180.0 {
+		maxLonIdx
+	} else {
+		let q = ((coord.x + 180.0) / 360.0 * lonScale) as I64
+		if q < 0 {
+			0u64
+		} else if q as U64 > maxLonIdx {
+			maxLonIdx
 		} else {
-			let mid = (minLat + maxLat) * 0.5
-			if coord.y >= mid {
-				ch = (ch << 1) | 1
-				minLat = mid
-			} else {
-				ch = ch << 1
-				maxLat = mid
-			}
-		}
-		isLon = !isLon
-		bit += 1
-		if bit == 5 {
-			sb.AppendByte(GEOHASH_BASE32.ByteAt(ch))
-			bit = 0
-			ch = 0
+			q as U64
 		}
 	}
-	.Ok(sb.Build())
+	if lonQ < maxLonIdx && coord.x >= -180.0 + (lonQ + 1u64) as F64 * lonStep {
+		lonQ += 1u64
+	} else if lonQ > 0u64 && coord.x < -180.0 + lonQ as F64 * lonStep {
+		lonQ -= 1u64
+	}
+
+	var latQ = if coord.y >= 90.0 {
+		maxLatIdx
+	} else {
+		let q = ((coord.y + 90.0) / 180.0 * latScale) as I64
+		if q < 0 {
+			0u64
+		} else if q as U64 > maxLatIdx {
+			maxLatIdx
+		} else {
+			q as U64
+		}
+	}
+	if latQ < maxLatIdx && coord.y >= -90.0 + (latQ + 1u64) as F64 * latStep {
+		latQ += 1u64
+	} else if latQ > 0u64 && coord.y < -90.0 + latQ as F64 * latStep {
+		latQ -= 1u64
+	}
+
+	let interleaved = if lonBits > latBits {
+		SpreadBits30(lonQ) | (SpreadBits30(latQ) << 1u64)
+	} else {
+		(SpreadBits30(lonQ) << 1u64) | SpreadBits30(latQ)
+	}
+
+	var out: Array[U8, 12] = Array.Zero()
+	var shift = (totalBits - 5) as U64
+	var idx: I64 = 0
+	for idx < precision {
+		out[idx] = GEOHASH_BASE32_BYTES[((interleaved >> shift) & 31u64) as I64]
+		if shift >= 5u64 {
+			shift -= 5u64
+		}
+		idx += 1
+	}
+	.Ok(String.FromBytes(out.AsSlice()[0..precision]))
 }
 
 /// Decodes a Geohash string into its center coordinate, bounding box, and half-cell errors.
@@ -148,44 +209,40 @@ pub fun GeohashDecode(hash: String) -> GeohashBox ! GeoError {
 		return .Err(GeoError.New(.InvalidGeohash, "geohash length must be between 1 and 12"))
 	}
 
-	var minLon = -180.0
-	var maxLon = 180.0
-	var minLat = -90.0
-	var maxLat = 90.0
-	var isLon = true
-
+	var code: U64 = 0u64
 	var i: I64 = 0
 	for i < n {
 		let val = GeohashCharValue(hash.ByteAt(i))
 		if val < 0 {
 			return .Err(GeoError.At(.InvalidGeohash, i, "invalid base32 character in geohash"))
 		}
-		var mask: I64 = 16
-		for mask > 0 {
-			if isLon {
-				let mid = (minLon + maxLon) * 0.5
-				if (val & mask) != 0 {
-					minLon = mid
-				} else {
-					maxLon = mid
-				}
-			} else {
-				let mid = (minLat + maxLat) * 0.5
-				if (val & mask) != 0 {
-					minLat = mid
-				} else {
-					maxLat = mid
-				}
-			}
-			isLon = !isLon
-			mask = mask >> 1
-		}
+		code = (code << 5u64) | (val as U64)
 		i += 1
 	}
 
-	let lonErr = (maxLon - minLon) * 0.5
-	let latErr = (maxLat - minLat) * 0.5
-	let center = Coord.FromLonLat((minLon + maxLon) * 0.5, (minLat + maxLat) * 0.5)
+	let totalBits = n * 5
+	let lonBits = (totalBits + 1) >> 1
+	let latBits = totalBits >> 1
+	let lonQ = if lonBits > latBits {
+		CompactBits30(code)
+	} else {
+		CompactBits30(code >> 1u64)
+	}
+	let latQ = if lonBits > latBits {
+		CompactBits30(code >> 1u64)
+	} else {
+		CompactBits30(code)
+	}
+
+	let lonStep = 360.0 / (1u64 << (lonBits as U64)) as F64
+	let latStep = 180.0 / (1u64 << (latBits as U64)) as F64
+	let minLon = -180.0 + lonQ as F64 * lonStep
+	let maxLon = minLon + lonStep
+	let minLat = -90.0 + latQ as F64 * latStep
+	let maxLat = minLat + latStep
+	let lonErr = lonStep * 0.5
+	let latErr = latStep * 0.5
+	let center = Coord.FromLonLat(minLon + lonErr, minLat + latErr)
 	.Ok(GeohashBox{
 		center: center
 		bbox: BBox.New(minLon, minLat, maxLon, maxLat)

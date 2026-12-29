@@ -337,3 +337,58 @@ fun TestRTreeStringPayloadAndGeodesicLowerBoundAdmissibility(t: ^testing.Test) {
 		bi += 1
 	}
 }
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestRTreeConcurrentQueriesAndWkbRace(t: ^testing.Test) {
+	let entries = List[RTreeEntry[I64]].WithCapacity(400)
+	var seed: U64 = 0x517CC1B727220A95u64
+	var i: I64 = 0
+	for i < 400 {
+		let lon = NextRandF64(var seed) * 200.0 - 100.0
+		let lat = NextRandF64(var seed) * 120.0 - 60.0
+		entries.Push(RTreeEntry[I64].FromPoint(Coord.FromLonLat(lon, lat), i))
+		i += 1
+	}
+	let tree = RTree[I64].BulkLoad(entries.AsSlice())
+	let ring = [
+		Coord.New(0.0, 0.0), Coord.New(10.0, 0.0), Coord.New(10.0, 10.0), Coord.New(0.0, 10.0),
+		Coord.New(0.0, 0.0),
+	]
+	let poly = Polygon.New(ring)
+
+	let h0 = spawn {
+		var okCount: I64 = 0
+		var iter: I64 = 0
+		for iter < 40 {
+			let hits = tree.QueryBBox(BBox.New(-20.0, -20.0, 20.0, 20.0))
+			let knn = tree.NearestKGeodesic(Coord.FromLonLat(0.0, 0.0), 5)
+			if hits.Len() > 0 && knn.Len() == 5 {
+				okCount += 1
+			}
+			iter += 1
+		}
+		okCount
+	}
+	let h1 = spawn {
+		var okCount: I64 = 0
+		var iter: I64 = 0
+		for iter < 40 {
+			let bytes = ToWkbLE(.Polygon(poly))
+			let decodedOk = match ParseWkb(bytes.AsSlice()) {
+				.Ok(g) => !g.IsEmpty()
+				.Err(_) => false
+			}
+			let pipOk = PointInPolygon(Coord.New(5.0, 5.0), poly) == .Inside &&
+				PointInPolygon(Coord.New(0.0, 5.0), poly) == .Boundary &&
+				Orient2D(Coord.New(0.0, 0.0), Coord.New(1e12, 1e12), Coord.New(2e12, 2e12 + 1e-3)) > 0.0
+			if decodedOk && pipOk {
+				okCount += 1
+			}
+			iter += 1
+		}
+		okCount
+	}
+	t.Equal(h0.Join(), 40)
+	t.Equal(h1.Join(), 40)
+}

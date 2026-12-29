@@ -63,14 +63,29 @@ All public APIs are re-exported from the root `geo` facade (`src/geo.lin`) via `
 | `geo.format` | WKT, RFC 7946 GeoJSON, ISO/OGC WKB (LE/BE/hex) |
 | `geo.index` | Bulk-loaded STR `RTree[T]`, dynamic insert, bbox window, best-first k-NN, Euclidean & geodesic radius search |
 
-## Development
+## Development & Benchmarks
 
 ```bash
 lin fmt --check .
 lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
 lin test --no-cache --race -v .
+lin bench --opt speed --samples 5 --time 300ms .
 ```
+
+Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `--opt speed --samples 5 --time 300ms`) before (`0.1.1`) vs after (`0.1.2` in-place stack Shewchuk expansion, Morton bit-interleaved Geohash, bbox-first exact PIP, exact-sized buffered WKB, monotonic Haversine-`h` R-Tree geodesic k-NN, `@Inline @NoGC` primitives):
+
+| Benchmark | `0.1.1` Median (allocs) | `0.1.2` Median (allocs) | Speedup |
+| --- | --- | --- | --- |
+| `BenchGeoOrient2DExactCollinear` | `1.9 us` (`590 B / 16a`) | **`235.1 ns`** (**`0 B / 0a`**) | **8.08x** (`16 -> 0` allocs) |
+| `BenchGeoWkbRoundTrip256` | `61.5 us` (`20.1 KB / 12a`) | **`11.6 us`** (**`8.2 KB / 5a`**) | **5.30x** (`2.45x` less heap) |
+| `BenchGeoPointInPolygon256` | `2.9 us` (`0 B / 0a`) | **`978.9 ns`** (**`0 B / 0a`**) | **2.96x** |
+| `BenchGeoRTreeNearestKGeodesic2000` | `42.0 us` (`7.1 KB / 7a`) | **`17.6 us`** (**`6.2 KB / 5a`**) | **2.39x** |
+| `BenchGeoGeohashEncodeDecode` | `611.9 ns` (`32 B / 1a`) | **`267.7 ns`** (**`16 B / 1a`**) | **2.29x** (`2.0x` less heap) |
+| `BenchGeoRTreeQueryBBox2000` | `3.0 us` (`5.7 KB / 10a`) | **`1.5 us`** (**`944 B / 4a`**) | **2.00x** (`6.0x` less heap) |
+| `BenchGeoVincentyInverse` | `966.3 ns` (`0 B / 0a`) | **`822.3 ns`** (**`0 B / 0a`**) | **1.18x** |
+| `BenchGeoRTreeBulkLoad2000` | `1.1 ms` (`178.5 KB / 291a`) | **`1.1 ms`** (**`160.1 KB / 286a`**) | `1.11x` less heap |
+| `BenchGeoHaversine1000` | `169.1 us` (`0 B / 0a`) | **`170.2 us`** (**`0 B / 0a`**) | `core.math` trig-bound |
 
 ## License
 

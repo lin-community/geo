@@ -38,6 +38,7 @@ struct PairF64 {
 }
 
 @Inline
+@NoGC
 fun TwoSum(a: F64, b: F64) -> PairF64 {
 	let x = a + b
 	let bVirt = x - a
@@ -48,6 +49,7 @@ fun TwoSum(a: F64, b: F64) -> PairF64 {
 }
 
 @Inline
+@NoGC
 fun TwoDiff(a: F64, b: F64) -> PairF64 {
 	let x = a - b
 	let bVirt = a - x
@@ -58,6 +60,7 @@ fun TwoDiff(a: F64, b: F64) -> PairF64 {
 }
 
 @Inline
+@NoGC
 fun SplitF64(a: F64) -> PairF64 {
 	let c = SPLITTER * a
 	let aBig = c - a
@@ -67,6 +70,7 @@ fun SplitF64(a: F64) -> PairF64 {
 }
 
 @Inline
+@NoGC
 fun TwoProduct(a: F64, b: F64) -> PairF64 {
 	let x = a * b
 	let sa = SplitF64(a)
@@ -78,116 +82,130 @@ fun TwoProduct(a: F64, b: F64) -> PairF64 {
 	PairF64{ hi: x; lo: y }
 }
 
-fun GrowExpansion(e: Slice[F64], b: F64) -> List[F64] {
-	var out = List[F64].WithCapacity(e.Len() + 1)
+// In-place stack-resident expansion buffer for exact 2D Shewchuk determinant (max 16 limbs).
+struct ExpBuf {
+	data: Array[F64, 16]
+	len: I64
+}
+
+def ExpBuf {
+	@Inline
+	@NoGC
+	fun New() -> ExpBuf {
+		ExpBuf{ data: Array.Zero(); len: 0 }
+	}
+
+	@Inline
+	@NoGC
+	fun Push(var self, v: F64) {
+		if self.len < 16 {
+			self.data[self.len] = v
+			self.len += 1
+		}
+	}
+}
+
+@NoGC
+fun GrowExpansionInPlace(var e: ExpBuf, b: F64) {
 	var q = b
+	var outLen: I64 = 0
 	var i: I64 = 0
-	for i < e.Len() {
-		let s = TwoSum(q, e[i])
+	let n = e.len
+	for i < n {
+		let s = TwoSum(q, e.data[i])
 		q = s.hi
 		if s.lo != 0.0 {
-			out.Push(s.lo)
+			e.data[outLen] = s.lo
+			outLen += 1
 		}
 		i += 1
 	}
-	if q != 0.0 || out.Len() == 0 {
-		out.Push(q)
+	if (q != 0.0 || outLen == 0) && outLen < 16 {
+		e.data[outLen] = q
+		outLen += 1
 	}
-	out
+	e.len = outLen
 }
 
-fun ExpansionSum(e: Slice[F64], f: Slice[F64]) -> List[F64] {
-	var acc = List[F64].WithCapacity(e.Len() + f.Len())
-	var i: I64 = 0
-	for i < e.Len() {
-		acc.Push(e[i])
-		i += 1
+@NoGC
+fun ScalePairInto(p: PairF64, b: F64, var out: ExpBuf) {
+	out.len = 0
+	if p.lo == 0.0 {
+		let prod = TwoProduct(p.hi, b)
+		if prod.lo != 0.0 {
+			out.Push(prod.lo)
+		}
+		if prod.hi != 0.0 || out.len == 0 {
+			out.Push(prod.hi)
+		}
+		return
 	}
-	var j: I64 = 0
-	for j < f.Len() {
-		acc = GrowExpansion(acc.AsSlice(), f[j])
-		j += 1
-	}
-	acc
-}
-
-fun ScaleExpansion(e: Slice[F64], b: F64) -> List[F64] {
-	var out = List[F64].WithCapacity(e.Len() * 2)
-	if e.Len() == 0 {
-		out.Push(0.0)
-		return out
-	}
-	let p0 = TwoProduct(e[0], b)
+	let p0 = TwoProduct(p.lo, b)
 	var q = p0.hi
 	if p0.lo != 0.0 {
 		out.Push(p0.lo)
 	}
-	var i: I64 = 1
-	for i < e.Len() {
-		let prod = TwoProduct(e[i], b)
-		let s1 = TwoSum(q, prod.lo)
-		if s1.lo != 0.0 {
-			out.Push(s1.lo)
-		}
-		let s2 = TwoSum(prod.hi, s1.hi)
-		q = s2.hi
-		if s2.lo != 0.0 {
-			out.Push(s2.lo)
-		}
-		i += 1
+	let p1 = TwoProduct(p.hi, b)
+	let s1 = TwoSum(q, p1.lo)
+	if s1.lo != 0.0 {
+		out.Push(s1.lo)
 	}
-	if q != 0.0 || out.Len() == 0 {
+	let s2 = TwoSum(p1.hi, s1.hi)
+	q = s2.hi
+	if s2.lo != 0.0 {
+		out.Push(s2.lo)
+	}
+	if q != 0.0 || out.len == 0 {
 		out.Push(q)
 	}
-	out
 }
 
-fun NegateExpansion(e: Slice[F64]) -> List[F64] {
-	var out = List[F64].WithCapacity(e.Len())
+@NoGC
+fun AddScaledPair(var acc: ExpBuf, p: PairF64, b: F64) {
+	var tmp = ExpBuf.New()
+	ScalePairInto(p, b, var tmp)
 	var i: I64 = 0
-	for i < e.Len() {
-		out.Push(-e[i])
+	for i < tmp.len {
+		GrowExpansionInPlace(var acc, tmp.data[i])
 		i += 1
 	}
-	out
 }
 
-fun ExpansionSignValue(e: Slice[F64]) -> F64 {
-	var i = e.Len() - 1
-	for i >= 0 {
-		if e[i] != 0.0 {
-			return e[i]
-		}
-		i -= 1
+@NoGC
+fun SubScaledPair(var acc: ExpBuf, p: PairF64, b: F64) {
+	var tmp = ExpBuf.New()
+	ScalePairInto(p, b, var tmp)
+	var i: I64 = 0
+	for i < tmp.len {
+		GrowExpansionInPlace(var acc, -tmp.data[i])
+		i += 1
 	}
-	0.0
 }
 
-fun ExactPairProduct(p: PairF64, q: PairF64) -> List[F64] {
-	var pe: List[F64] = []
-	if p.lo != 0.0 {
-		pe.Push(p.lo)
-	}
-	pe.Push(p.hi)
-	let termHi = ScaleExpansion(pe.AsSlice(), q.hi)
-	if q.lo == 0.0 {
-		return termHi
-	}
-	let termLo = ScaleExpansion(pe.AsSlice(), q.lo)
-	ExpansionSum(termHi.AsSlice(), termLo.AsSlice())
-}
-
+@NoGC
 fun Orient2DExact(a: Coord, b: Coord, c: Coord) -> F64 {
 	let acx = TwoDiff(a.x, c.x)
 	let bcx = TwoDiff(b.x, c.x)
 	let acy = TwoDiff(a.y, c.y)
 	let bcy = TwoDiff(b.y, c.y)
 
-	let left = ExactPairProduct(acx, bcy)
-	let right = ExactPairProduct(acy, bcx)
-	let negRight = NegateExpansion(right.AsSlice())
-	let diff = ExpansionSum(left.AsSlice(), negRight.AsSlice())
-	ExpansionSignValue(diff.AsSlice())
+	var acc = ExpBuf.New()
+	ScalePairInto(acx, bcy.hi, var acc)
+	if bcy.lo != 0.0 {
+		AddScaledPair(var acc, acx, bcy.lo)
+	}
+	SubScaledPair(var acc, acy, bcx.hi)
+	if bcx.lo != 0.0 {
+		SubScaledPair(var acc, acy, bcx.lo)
+	}
+	var i = acc.len - 1
+	for i >= 0 {
+		if acc.data[i] != 0.0 {
+			return acc.data[i]
+		}
+		i -= 1
+	}
+	0.0
 }
 
 /// Adaptive exact 2D orientation determinant `det([a - c, b - c])`.
@@ -199,6 +217,8 @@ fun Orient2DExact(a: Coord, b: Coord, c: Coord) -> F64 {
 ///
 /// Uses a fast floating-point filter with Shewchuk error-free expansion fallback so the
 /// sign is exact even for nearly-collinear IEEE-754 coordinates.
+@Inline
+@NoGC
 pub fun Orient2D(a: Coord, b: Coord, c: Coord) -> F64 {
 	let detLeft = (a.x - c.x) * (b.y - c.y)
 	let detRight = (a.y - c.y) * (b.x - c.x)
@@ -227,6 +247,8 @@ pub fun Orient2D(a: Coord, b: Coord, c: Coord) -> F64 {
 }
 
 /// Classifies the orientation of three 2D points `(a, b, c)` using exact `Orient2D`.
+@Inline
+@NoGC
 pub fun Orient(a: Coord, b: Coord, c: Coord) -> Orientation {
 	let d = Orient2D(a, b, c)
 	if d > 0.0 {
@@ -239,15 +261,20 @@ pub fun Orient(a: Coord, b: Coord, c: Coord) -> Orientation {
 }
 
 /// Returns `true` if point `p` lies strictly on or at the endpoints of closed segment `[a, b]`.
+@Inline
+@NoGC
 pub fun PointOnSegment(p: Coord, a: Coord, b: Coord) -> Bool {
-	if Orient2D(a, b, p) != 0.0 {
-		return false
-	}
 	let minX = if a.x < b.x { a.x } else { b.x }
 	let maxX = if a.x > b.x { a.x } else { b.x }
+	if p.x < minX || p.x > maxX {
+		return false
+	}
 	let minY = if a.y < b.y { a.y } else { b.y }
 	let maxY = if a.y > b.y { a.y } else { b.y }
-	p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY
+	if p.y < minY || p.y > maxY {
+		return false
+	}
+	Orient2D(a, b, p) == 0.0
 }
 
 /// Result of computing the intersection of two closed 2D line segments.
@@ -349,6 +376,8 @@ pub fun SegmentIntersection(a1: Coord, a2: Coord, b1: Coord, b2: Coord) -> Segme
 }
 
 /// Returns the closest point on closed segment `[a, b]` to `p`.
+@Inline
+@NoGC
 pub fun ClosestPointOnSegment(p: Coord, a: Coord, b: Coord) -> Coord {
 	let dx = b.x - a.x
 	let dy = b.y - a.y
@@ -361,12 +390,16 @@ pub fun ClosestPointOnSegment(p: Coord, a: Coord, b: Coord) -> Coord {
 }
 
 /// Returns the squared Euclidean distance from point `p` to closed segment `[a, b]`.
+@Inline
+@NoGC
 pub fun PointToSegmentDistSq(p: Coord, a: Coord, b: Coord) -> F64 {
 	let closest = ClosestPointOnSegment(p, a, b)
 	p.DistSq(closest)
 }
 
 /// Returns the Euclidean distance from point `p` to closed segment `[a, b]`.
+@Inline
+@NoGC
 pub fun PointToSegmentDist(p: Coord, a: Coord, b: Coord) -> F64 {
 	math.Sqrt(PointToSegmentDistSq(p, a, b))
 }
