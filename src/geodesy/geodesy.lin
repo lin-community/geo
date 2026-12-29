@@ -1,0 +1,407 @@
+//! WGS84 ellipsoidal and spherical geodesy: Haversine, Vincenty inverse/direct,
+//! bearings, destination points, midpoints, and exact spherical polygon area.
+
+import core.math
+import geo.geom { Coord; LineString; Polygon }
+
+/// WGS84 semi-major axis in meters.
+pub const WGS84_A: F64 = 6378137.0
+/// WGS84 flattening factor (`1 / 298.257223563`).
+pub const WGS84_F: F64 = 0.0033528106647474805
+/// WGS84 semi-minor axis in meters (`WGS84_A * (1 - WGS84_F)`).
+pub const WGS84_B: F64 = 6356752.314245179
+/// IUGG mean Earth radius in meters (used for Haversine and spherical formulas).
+pub const EARTH_MEAN_RADIUS_M: F64 = 6371008.8
+/// WGS84 authalic (equal-area sphere) radius in meters.
+pub const WGS84_AUTHALIC_RADIUS_M: F64 = 6371007.180918474
+/// WGS84 mean meridional radius in meters (quarter meridian / (pi / 2), for antipodal fallback).
+const WGS84_MERIDIAN_MEAN_RADIUS_M: F64 = 6367449.145823415
+
+const DEG_TO_RAD: F64 = 0.017453292519943295
+const RAD_TO_DEG: F64 = 57.29577951308232
+
+/// Converts degrees to radians.
+pub fun DegToRad(deg: F64) -> F64 {
+	deg * DEG_TO_RAD
+}
+
+/// Converts radians to degrees.
+pub fun RadToDeg(rad: F64) -> F64 {
+	rad * RAD_TO_DEG
+}
+
+/// Normalizes longitude in degrees to `[-180.0, 180.0]`.
+pub fun NormalizeLon(lon: F64) -> F64 {
+	if !math.IsFinite(lon) {
+		return lon
+	}
+	var x = lon
+	for x > 180.0 {
+		x -= 360.0
+	}
+	for x < -180.0 {
+		x += 360.0
+	}
+	x
+}
+
+/// Normalizes a bearing in degrees to `[0.0, 360.0)`.
+pub fun NormalizeBearing(deg: F64) -> F64 {
+	if !math.IsFinite(deg) {
+		return deg
+	}
+	let n = math.Floor(deg / 360.0)
+	var b = deg - n * 360.0
+	if b < 0.0 {
+		b += 360.0
+	}
+	if b >= 360.0 {
+		b -= 360.0
+	}
+	b
+}
+
+fun WrapDeltaRad(d: F64) -> F64 {
+	var x = d
+	for x > math.PI {
+		x -= math.TAU
+	}
+	for x < -math.PI {
+		x += math.TAU
+	}
+	x
+}
+
+fun SphericalCentralAngle(a: Coord, b: Coord) -> F64 {
+	let lat1 = DegToRad(a.y)
+	let lat2 = DegToRad(b.y)
+	let dLat = lat2 - lat1
+	let dLon = WrapDeltaRad(DegToRad(b.x - a.x))
+	let sinHalfLat = math.Sin(dLat * 0.5)
+	let sinHalfLon = math.Sin(dLon * 0.5)
+	let h = sinHalfLat * sinHalfLat + math.Cos(lat1) * math.Cos(lat2) * sinHalfLon * sinHalfLon
+	let clamped = math.Clamp(h, 0.0, 1.0)
+	2.0 * math.Atan2(math.Sqrt(clamped), math.Sqrt(1.0 - clamped))
+}
+
+/// Computes great-circle distance in meters between `(lon, lat)` coordinates `a` and `b`
+/// using the Haversine formula on the IUGG mean Earth sphere (`R = 6371008.8 m`).
+pub fun HaversineDistance(a: Coord, b: Coord) -> F64 {
+	EARTH_MEAN_RADIUS_M * SphericalCentralAngle(a, b)
+}
+
+/// Result of a WGS84 Vincenty inverse geodesic calculation.
+pub struct VincentyResult {
+	/// Geodesic surface distance in meters.
+	pub distanceM: F64
+	/// Forward azimuth at start point in degrees `[0, 360)`.
+	pub initialBearingDeg: F64
+	/// Forward azimuth at end point in degrees `[0, 360)`.
+	pub finalBearingDeg: F64
+	/// `true` if Vincenty converged on the WGS84 ellipsoid; `false` if the antipodal fallback was used.
+	pub converged: Bool
+}
+
+/// Computes geodesic distance and azimuths between `(lon, lat)` points `a` and `b` on the WGS84 ellipsoid.
+///
+/// Falls back cleanly to a meridional-radius antipodal geodesic approximation when points are
+/// nearly antipodal and classical Vincenty iteration does not converge.
+pub fun VincentyInverse(a: Coord, b: Coord) -> VincentyResult {
+	let lat1 = DegToRad(math.Clamp(a.y, -90.0, 90.0))
+	let lat2 = DegToRad(math.Clamp(b.y, -90.0, 90.0))
+	let l = WrapDeltaRad(DegToRad(b.x - a.x))
+
+	if math.Abs(lat1 - lat2) < 1e-15 && math.Abs(l) < 1e-15 {
+		return VincentyResult{
+			distanceM: 0.0
+			initialBearingDeg: 0.0
+			finalBearingDeg: 0.0
+			converged: true
+		}
+	}
+
+	let u1 = if a.y >= 90.0 {
+		math.HALF_PI
+	} else if a.y <= -90.0 {
+		-math.HALF_PI
+	} else {
+		math.Atan((1.0 - WGS84_F) * math.Tan(lat1))
+	}
+	let u2 = if b.y >= 90.0 {
+		math.HALF_PI
+	} else if b.y <= -90.0 {
+		-math.HALF_PI
+	} else {
+		math.Atan((1.0 - WGS84_F) * math.Tan(lat2))
+	}
+	let sinU1 = math.Sin(u1)
+	let cosU1 = math.Cos(u1)
+	let sinU2 = math.Sin(u2)
+	let cosU2 = math.Cos(u2)
+
+	var lam = l
+	var sinSigma = 0.0
+	var cosSigma = 0.0
+	var sigma = 0.0
+	var sinAlpha = 0.0
+	var cosSqAlpha = 0.0
+	var cos2SigmaM = 0.0
+	var converged = false
+
+	var iter: I64 = 0
+	for iter < 200 {
+		let sinLam = math.Sin(lam)
+		let cosLam = math.Cos(lam)
+		let t1 = cosU2 * sinLam
+		let t2 = cosU1 * sinU2 - sinU1 * cosU2 * cosLam
+		sinSigma = math.Sqrt(t1 * t1 + t2 * t2)
+		cosSigma = sinU1 * sinU2 + cosU1 * cosU2 * cosLam
+		if sinSigma < 1e-15 {
+			if cosSigma >= 0.0 {
+				return VincentyResult{
+					distanceM: 0.0
+					initialBearingDeg: 0.0
+					finalBearingDeg: 0.0
+					converged: true
+				}
+			}
+			// Exact antipodal points (e.g. poles or equatorial antipodes): use antipodal fallback.
+			break
+		}
+		sigma = math.Atan2(sinSigma, cosSigma)
+		sinAlpha = cosU1 * cosU2 * sinLam / sinSigma
+		cosSqAlpha = 1.0 - sinAlpha * sinAlpha
+		if cosSqAlpha > 1e-18 {
+			cos2SigmaM = cosSigma - 2.0 * sinU1 * sinU2 / cosSqAlpha
+		} else {
+			cos2SigmaM = 0.0
+		}
+		let c = WGS84_F / 16.0 * cosSqAlpha * (4.0 + WGS84_F * (4.0 - 3.0 * cosSqAlpha))
+		let lamPrev = lam
+		lam = l + (1.0 - c) * WGS84_F * sinAlpha * (sigma + c * sinSigma * (cos2SigmaM + c * cosSigma * (-1.0 + 2.0 * cos2SigmaM * cos2SigmaM)))
+
+		if math.Abs(lam) > math.PI {
+			break
+		}
+		if math.Abs(lam - lamPrev) < 1e-12 {
+			converged = true
+			break
+		}
+		iter += 1
+	}
+
+	if !converged {
+		let centralAngle = SphericalCentralAngle(a, b)
+		let dist = WGS84_MERIDIAN_MEAN_RADIUS_M * centralAngle
+		let initBrg = InitialBearing(a, b)
+		let finBrg = FinalBearing(a, b)
+		return VincentyResult{
+			distanceM: dist
+			initialBearingDeg: initBrg
+			finalBearingDeg: finBrg
+			converged: false
+		}
+	}
+
+	let uSq = cosSqAlpha * (WGS84_A * WGS84_A - WGS84_B * WGS84_B) / (WGS84_B * WGS84_B)
+	let bigA = 1.0 + uSq / 16384.0 * (4096.0 + uSq * (-768.0 + uSq * (320.0 - 175.0 * uSq)))
+	let bigB = uSq / 1024.0 * (256.0 + uSq * (-128.0 + uSq * (74.0 - 47.0 * uSq)))
+	let deltaSigma = bigB * sinSigma * (cos2SigmaM + bigB / 4.0 * (cosSigma * (-1.0 + 2.0 * cos2SigmaM * cos2SigmaM) - bigB / 6.0 * cos2SigmaM * (-3.0 + 4.0 * sinSigma * sinSigma) * (-3.0 + 4.0 * cos2SigmaM * cos2SigmaM)))
+	let s = WGS84_B * bigA * (sigma - deltaSigma)
+
+	let sinLam = math.Sin(lam)
+	let cosLam = math.Cos(lam)
+	let alpha1 = math.Atan2(cosU2 * sinLam, cosU1 * sinU2 - sinU1 * cosU2 * cosLam)
+	let alpha2 = math.Atan2(cosU1 * sinLam, -sinU1 * cosU2 + cosU1 * sinU2 * cosLam)
+
+	VincentyResult{
+		distanceM: s
+		initialBearingDeg: NormalizeBearing(RadToDeg(alpha1))
+		finalBearingDeg: NormalizeBearing(RadToDeg(alpha2))
+		converged: true
+	}
+}
+
+/// Computes WGS84 ellipsoidal distance in meters between `(lon, lat)` points `a` and `b`.
+pub fun VincentyDistance(a: Coord, b: Coord) -> F64 {
+	VincentyInverse(a, b).distanceM
+}
+
+/// Computes the initial great-circle bearing in degrees `[0, 360)` from `a` to `b`.
+pub fun InitialBearing(a: Coord, b: Coord) -> F64 {
+	let lat1 = DegToRad(a.y)
+	let lat2 = DegToRad(b.y)
+	let dLon = DegToRad(b.x - a.x)
+	let y = math.Sin(dLon) * math.Cos(lat2)
+	let x = math.Cos(lat1) * math.Sin(lat2) - math.Sin(lat1) * math.Cos(lat2) * math.Cos(dLon)
+	NormalizeBearing(RadToDeg(math.Atan2(y, x)))
+}
+
+/// Computes the final great-circle bearing in degrees `[0, 360)` arriving at `b` from `a`.
+pub fun FinalBearing(a: Coord, b: Coord) -> F64 {
+	NormalizeBearing(InitialBearing(b, a) + 180.0)
+}
+
+/// Computes the spherical destination coordinate starting at `origin` `(lon, lat)`,
+/// travelling `distanceM` meters along initial bearing `bearingDeg` (degrees clockwise from North).
+pub fun DestinationPoint(origin: Coord, bearingDeg: F64, distanceM: F64) -> Coord {
+	let lat1 = DegToRad(origin.y)
+	let lon1 = DegToRad(origin.x)
+	let brg = DegToRad(bearingDeg)
+	let angDist = distanceM / EARTH_MEAN_RADIUS_M
+
+	let sinLat1 = math.Sin(lat1)
+	let cosLat1 = math.Cos(lat1)
+	let sinAd = math.Sin(angDist)
+	let cosAd = math.Cos(angDist)
+
+	let sinLat2 = math.Clamp(sinLat1 * cosAd + cosLat1 * sinAd * math.Cos(brg), -1.0, 1.0)
+	let lat2 = math.Asin(sinLat2)
+	let lon2 = lon1 + math.Atan2(math.Sin(brg) * sinAd * cosLat1, cosAd - sinLat1 * sinLat2)
+
+	Coord.FromLonLat(NormalizeLon(RadToDeg(lon2)), RadToDeg(lat2))
+}
+
+/// Computes the WGS84 ellipsoidal destination coordinate (Vincenty direct formula).
+pub fun VincentyDirect(origin: Coord, bearingDeg: F64, distanceM: F64) -> Coord {
+	if math.Abs(distanceM) < 1e-12 {
+		return origin
+	}
+	let lat1 = DegToRad(math.Clamp(origin.y, -90.0, 90.0))
+	let lon1 = DegToRad(origin.x)
+	let alpha1 = DegToRad(bearingDeg)
+	let sinAlpha1 = math.Sin(alpha1)
+	let cosAlpha1 = math.Cos(alpha1)
+
+	let tanU1 = if origin.y >= 90.0 {
+		1e15
+	} else if origin.y <= -90.0 {
+		-1e15
+	} else {
+		(1.0 - WGS84_F) * math.Tan(lat1)
+	}
+	let cosU1 = 1.0 / math.Sqrt(1.0 + tanU1 * tanU1)
+	let sinU1 = tanU1 * cosU1
+	let sigma1 = math.Atan2(tanU1, cosAlpha1)
+	let sinAlpha = cosU1 * sinAlpha1
+	let cosSqAlpha = 1.0 - sinAlpha * sinAlpha
+	let uSq = cosSqAlpha * (WGS84_A * WGS84_A - WGS84_B * WGS84_B) / (WGS84_B * WGS84_B)
+	let bigA = 1.0 + uSq / 16384.0 * (4096.0 + uSq * (-768.0 + uSq * (320.0 - 175.0 * uSq)))
+	let bigB = uSq / 1024.0 * (256.0 + uSq * (-128.0 + uSq * (74.0 - 47.0 * uSq)))
+
+	var sigma = distanceM / (WGS84_B * bigA)
+	var sinSigma = 0.0
+	var cosSigma = 0.0
+	var cos2SigmaM = 0.0
+
+	var iter: I64 = 0
+	for iter < 200 {
+		cos2SigmaM = math.Cos(2.0 * sigma1 + sigma)
+		sinSigma = math.Sin(sigma)
+		cosSigma = math.Cos(sigma)
+		let deltaSigma = bigB * sinSigma * (cos2SigmaM + bigB / 4.0 * (cosSigma * (-1.0 + 2.0 * cos2SigmaM * cos2SigmaM) - bigB / 6.0 * cos2SigmaM * (-3.0 + 4.0 * sinSigma * sinSigma) * (-3.0 + 4.0 * cos2SigmaM * cos2SigmaM)))
+		let sigmaPrev = sigma
+		sigma = distanceM / (WGS84_B * bigA) + deltaSigma
+		if math.Abs(sigma - sigmaPrev) < 1e-12 {
+			break
+		}
+		iter += 1
+	}
+
+	let tmp = sinU1 * sinSigma - cosU1 * cosSigma * cosAlpha1
+	let lat2 = math.Atan2(
+		sinU1 * cosSigma + cosU1 * sinSigma * cosAlpha1,
+		(1.0 - WGS84_F) * math.Sqrt(sinAlpha * sinAlpha + tmp * tmp),
+	)
+	let lam = math.Atan2(sinSigma * sinAlpha1, cosU1 * cosSigma - sinU1 * sinSigma * cosAlpha1)
+	let c = WGS84_F / 16.0 * cosSqAlpha * (4.0 + WGS84_F * (4.0 - 3.0 * cosSqAlpha))
+	let l = lam - (1.0 - c) * WGS84_F * sinAlpha * (sigma + c * sinSigma * (cos2SigmaM + c * cosSigma * (-1.0 + 2.0 * cos2SigmaM * cos2SigmaM)))
+	let lon2 = lon1 + l
+	Coord.FromLonLat(NormalizeLon(RadToDeg(lon2)), RadToDeg(lat2))
+}
+
+/// Computes the spherical geodesic midpoint between `(lon, lat)` points `a` and `b`.
+pub fun GeodesicMidpoint(a: Coord, b: Coord) -> Coord {
+	let lat1 = DegToRad(a.y)
+	let lon1 = DegToRad(a.x)
+	let lat2 = DegToRad(b.y)
+	let dLon = DegToRad(b.x - a.x)
+
+	let bx = math.Cos(lat2) * math.Cos(dLon)
+	let by = math.Cos(lat2) * math.Sin(dLon)
+	let lat3 = math.Atan2(
+		math.Sin(lat1) + math.Sin(lat2),
+		math.Sqrt((math.Cos(lat1) + bx) * (math.Cos(lat1) + bx) + by * by),
+	)
+	let lon3 = lon1 + math.Atan2(by, math.Cos(lat1) + bx)
+	Coord.FromLonLat(NormalizeLon(RadToDeg(lon3)), RadToDeg(lat3))
+}
+
+/// Computes the signed spherical area in square meters of a geographic linear ring `(lon, lat)`.
+/// Positive for counter-clockwise rings, negative for clockwise rings, using the exact
+/// spherical trapezoid excess formula on the WGS84 authalic sphere (`R = 6371007.1809 m`).
+pub fun SphericalRingSignedArea(ring: Slice[Coord]) -> F64 {
+	let n = ring.Len()
+	if n < 3 {
+		return 0.0
+	}
+	var sum = 0.0
+	var lonSum = 0.0
+	var i: I64 = 0
+	for i < n {
+		let p1 = ring[i]
+		let p2 = ring[(i + 1) % n]
+		let lat1 = DegToRad(math.Clamp(p1.y, -90.0, 90.0))
+		let lat2 = DegToRad(math.Clamp(p2.y, -90.0, 90.0))
+		let dLon = WrapDeltaRad(DegToRad(p2.x - p1.x))
+		lonSum += dLon
+		let halfDLon = dLon * 0.5
+		let sinAvgLat = math.Sin((lat1 + lat2) * 0.5)
+		let cosHalfDLat = math.Cos((lat2 - lat1) * 0.5)
+		let trap = 2.0 * math.Atan2(math.Tan(halfDLon) * sinAvgLat, cosHalfDLat)
+		sum += trap
+		i += 1
+	}
+	// Correct for rings that wind around a pole (|lonSum| ~ 2*pi).
+	var excess = -sum
+	if lonSum > math.PI {
+		excess += math.TAU
+	} else if lonSum < -math.PI {
+		excess -= math.TAU
+	}
+	excess * WGS84_AUTHALIC_RADIUS_M * WGS84_AUTHALIC_RADIUS_M
+}
+
+/// Computes the non-negative spherical area in square meters of a geographic linear ring.
+pub fun SphericalRingArea(ring: Slice[Coord]) -> F64 {
+	math.Abs(SphericalRingSignedArea(ring))
+}
+
+/// Computes the geodesic surface area in square meters of a geographic `Polygon` (exterior minus holes).
+pub fun SphericalPolygonArea(poly: Polygon) -> F64 {
+	if poly.IsEmpty() {
+		return 0.0
+	}
+	var area = SphericalRingArea(poly.exterior.AsSlice())
+	var i: I64 = 0
+	for i < poly.holes.Len() {
+		area -= SphericalRingArea(poly.holes[i].AsSlice())
+		i += 1
+	}
+	if area < 0.0 { 0.0 } else { area }
+}
+
+/// Computes the geodesic length in meters of a geographic `LineString` using Haversine segments.
+pub fun SphericalLineLength(line: LineString) -> F64 {
+	let n = line.coords.Len()
+	if n < 2 {
+		return 0.0
+	}
+	var total = 0.0
+	var i: I64 = 1
+	for i < n {
+		total += HaversineDistance(line.coords[i - 1], line.coords[i])
+		i += 1
+	}
+	total
+}

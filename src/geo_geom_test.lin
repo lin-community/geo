@@ -1,0 +1,97 @@
+//! Unit tests for `geo.geom` primitives and root `geo` facade re-exports.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.json
+import std.testing
+
+@Test
+fun TestCoordAndBBoxPrimitives(t: ^testing.Test) {
+	let a = Coord.New(3.0, 4.0)
+	let b = Coord.FromLonLat(0.0, 0.0)
+	t.Equal(a.Lon(), 3.0)
+	t.Equal(a.Lat(), 4.0)
+	t.Assert(a.IsFinite())
+	t.Assert(math.Abs(a.Dist(b) - 5.0) < 1e-12)
+	t.Assert(math.Abs(a.DistSq(b) - 25.0) < 1e-12)
+	t.Equal(a.Add(Coord.New(1.0, -2.0)), Coord.New(4.0, 2.0))
+	t.Equal(a.Sub(Coord.New(1.0, 1.0)), Coord.New(2.0, 3.0))
+	t.Equal(a.Scale(2.0), Coord.New(6.0, 8.0))
+	t.Assert(math.Abs(a.Dot(Coord.New(2.0, -1.0)) - 2.0) < 1e-12)
+	t.Assert(math.Abs(Coord.New(1.0, 0.0).Cross(Coord.New(0.0, 1.0)) - 1.0) < 1e-12)
+	t.Assert(a.ApproxEq(Coord.New(3.0 + 1e-10, 4.0 - 1e-10), 1e-9))
+
+	// BBox normalization and operations
+	let box1 = BBox.New(10.0, 20.0, 0.0, 5.0)
+	t.Equal(box1.minX, 0.0)
+	t.Equal(box1.minY, 5.0)
+	t.Equal(box1.maxX, 10.0)
+	t.Equal(box1.maxY, 20.0)
+	t.Assert(!box1.IsEmpty())
+	t.Assert(box1.IsFinite())
+	t.Assert(math.Abs(box1.Width() - 10.0) < 1e-12)
+	t.Assert(math.Abs(box1.Height() - 15.0) < 1e-12)
+	t.Assert(math.Abs(box1.Area() - 150.0) < 1e-12)
+	t.Equal(box1.Center(), Coord.New(5.0, 12.5))
+
+	let box2 = BBox.New(8.0, 10.0, 14.0, 25.0)
+	t.Assert(box1.Intersects(box2))
+	t.Assert(box1.Contains(Coord.New(0.0, 5.0)))
+	t.Assert(!box1.Contains(Coord.New(-0.1, 5.0)))
+	t.Assert(box1.ContainsBBox(BBox.New(1.0, 6.0, 9.0, 19.0)))
+	t.Assert(!box1.ContainsBBox(box2))
+
+	let inter = t.AssertSome(box1.Intersection(box2))
+	t.Equal(inter, BBox.New(8.0, 10.0, 10.0, 20.0))
+
+	let union = box1.Expand(box2)
+	t.Equal(union, BBox.New(0.0, 5.0, 14.0, 25.0))
+	t.Assert(math.Abs(box1.MinDistSq(Coord.New(5.0, 10.0))) < 1e-12)
+	t.Assert(math.Abs(box1.MinDist(Coord.New(13.0, 24.0)) - 5.0) < 1e-12)
+
+	let empty = BBox.Empty()
+	t.Assert(empty.IsEmpty())
+	t.Equal(empty.Area(), 0.0)
+	t.Assert(!empty.Intersects(box1))
+	t.Equal(empty.Expand(box1), box1)
+	t.Equal(box1.Expand(empty), box1)
+}
+
+@Test
+fun TestGeometryTypesAndFeatureCollection(t: ^testing.Test) {
+	let p = Point.New(1.0, 2.0)
+	t.Equal(Geometry.Point(p).TypeName(), "Point")
+	t.Assert(!Geometry.Point(p).IsEmpty())
+
+	let ls = LineString.New([Coord.New(0.0, 0.0), Coord.New(3.0, 4.0), Coord.New(3.0, 9.0)])
+	t.Equal(ls.Len(), 3)
+	t.Assert(!ls.IsClosed())
+	t.Assert(math.Abs(ls.Length() - 10.0) < 1e-12)
+
+	let ring = [
+		Coord.New(0.0, 0.0), Coord.New(10.0, 0.0), Coord.New(10.0, 10.0), Coord.New(0.0, 10.0),
+		Coord.New(0.0, 0.0),
+	]
+	let hole = [
+		Coord.New(2.0, 2.0), Coord.New(2.0, 4.0), Coord.New(4.0, 4.0), Coord.New(4.0, 2.0),
+		Coord.New(2.0, 2.0),
+	]
+	let poly = Polygon.WithHoles(ring, [hole])
+	t.Equal(poly.HoleCount(), 1)
+	let polyBox = t.AssertSome(poly.BBox())
+	t.Equal(polyBox, BBox.New(0.0, 0.0, 10.0, 10.0))
+
+	let props = Map[String, json.Value].New()
+	props.Set("name", .Str("park"))
+	let f1 = Feature.WithProperties(.Some("f1"), .Some(.Polygon(poly)), props)
+	let f2 = Feature.New(.Some(.Point(Point.New(20.0, -5.0))))
+	let fc = FeatureCollection.New([f1, f2])
+	t.Equal(fc.Len(), 2)
+	let fcBox = t.AssertSome(fc.ComputeBBox())
+	t.Equal(fcBox, BBox.New(0.0, -5.0, 20.0, 10.0))
+
+	let err = GeoError.At(.InvalidWkt, 12, "bad token")
+	t.Equal(err.kind, .InvalidWkt)
+	t.Assert(err.ToString().Contains("12"))
+}

@@ -1,0 +1,791 @@
+//! Core 2D GIS geometry primitives, bounding boxes, and GeoJSON-compatible Feature containers.
+
+import core.math
+import std.json
+
+/// A 2D coordinate (`x` = easting / longitude, `y` = northing / latitude).
+pub struct Coord {
+	pub x: F64
+	pub y: F64
+}
+
+def Coord {
+	/// Creates a coordinate `(x, y)`.
+	pub fun New(x: F64, y: F64) -> Coord {
+		Coord{ x: x; y: y }
+	}
+
+	/// Creates a geographic coordinate from `(lon, lat)` in decimal degrees.
+	pub fun FromLonLat(lon: F64, lat: F64) -> Coord {
+		Coord{ x: lon; y: lat }
+	}
+
+	/// Returns the longitude (`x`) component.
+	pub fun Lon(self) -> F64 {
+		self.x
+	}
+
+	/// Returns the latitude (`y`) component.
+	pub fun Lat(self) -> F64 {
+		self.y
+	}
+
+	/// Returns `true` if both `x` and `y` are finite IEEE-754 numbers.
+	pub fun IsFinite(self) -> Bool {
+		math.IsFinite(self.x) && math.IsFinite(self.y)
+	}
+
+	/// Returns `true` if both coordinates match within `eps`.
+	pub fun ApproxEq(self, other: Coord, eps: F64) -> Bool {
+		math.Abs(self.x - other.x) <= eps && math.Abs(self.y - other.y) <= eps
+	}
+
+	/// Returns the squared Euclidean distance to `other`.
+	pub fun DistSq(self, other: Coord) -> F64 {
+		let dx = self.x - other.x
+		let dy = self.y - other.y
+		dx * dx + dy * dy
+	}
+
+	/// Returns the Euclidean distance to `other`.
+	pub fun Dist(self, other: Coord) -> F64 {
+		math.Sqrt(self.DistSq(other))
+	}
+
+	/// Vector addition.
+	pub fun Add(self, other: Coord) -> Coord {
+		Coord{ x: self.x + other.x; y: self.y + other.y }
+	}
+
+	/// Vector subtraction (`self - other`).
+	pub fun Sub(self, other: Coord) -> Coord {
+		Coord{ x: self.x - other.x; y: self.y - other.y }
+	}
+
+	/// Scalar multiplication.
+	pub fun Scale(self, factor: F64) -> Coord {
+		Coord{ x: self.x * factor; y: self.y * factor }
+	}
+
+	/// 2D dot product.
+	pub fun Dot(self, other: Coord) -> F64 {
+		self.x * other.x + self.y * other.y
+	}
+
+	/// 2D perpendicular dot product (`self.x * other.y - self.y * other.x`).
+	pub fun Cross(self, other: Coord) -> F64 {
+		self.x * other.y - self.y * other.x
+	}
+}
+
+def Coord: Eq {
+	pub fun Eq(self, other: Coord) -> Bool {
+		self.x == other.x && self.y == other.y
+	}
+}
+
+/// Axis-aligned 2D bounding box (`[minX, maxX] x [minY, maxY]`).
+/// An empty bounding box is represented with `minX > maxX` or `minY > maxY`.
+pub struct BBox {
+	pub minX: F64
+	pub minY: F64
+	pub maxX: F64
+	pub maxY: F64
+}
+
+def BBox {
+	/// Creates a normalized bounding box from corner bounds.
+	pub fun New(minX: F64, minY: F64, maxX: F64, maxY: F64) -> BBox {
+		let loX = if minX <= maxX { minX } else { maxX }
+		let hiX = if minX <= maxX { maxX } else { minX }
+		let loY = if minY <= maxY { minY } else { maxY }
+		let hiY = if minY <= maxY { maxY } else { minY }
+		BBox{
+			minX: loX
+			minY: loY
+			maxX: hiX
+			maxY: hiY
+		}
+	}
+
+	/// Creates a degenerate bounding box enclosing a single coordinate.
+	pub fun FromCoord(c: Coord) -> BBox {
+		BBox{
+			minX: c.x
+			minY: c.y
+			maxX: c.x
+			maxY: c.y
+		}
+	}
+
+	/// Returns an empty bounding box (`min > max`).
+	pub fun Empty() -> BBox {
+		BBox{
+			minX: 1.0
+			minY: 1.0
+			maxX: -1.0
+			maxY: -1.0
+		}
+	}
+
+	/// Computes the bounding box enclosing all coordinates in `coords`, or `.None` if empty.
+	pub fun FromCoords(coords: Slice[Coord]) -> ?BBox {
+		let n = coords.Len()
+		if n <= 0 {
+			return .None
+		}
+		var minX = coords[0].x
+		var minY = coords[0].y
+		var maxX = minX
+		var maxY = minY
+		var i: I64 = 1
+		for i < n {
+			let c = coords[i]
+			if c.x < minX {
+				minX = c.x
+			}
+			if c.x > maxX {
+				maxX = c.x
+			}
+			if c.y < minY {
+				minY = c.y
+			}
+			if c.y > maxY {
+				maxY = c.y
+			}
+			i += 1
+		}
+		.Some(BBox{
+			minX: minX
+			minY: minY
+			maxX: maxX
+			maxY: maxY
+		})
+	}
+
+	/// Returns `true` if this bounding box is empty.
+	pub fun IsEmpty(self) -> Bool {
+		self.minX > self.maxX || self.minY > self.maxY
+	}
+
+	/// Returns `true` if all four bounds are finite.
+	pub fun IsFinite(self) -> Bool {
+		math.IsFinite(self.minX) && math.IsFinite(self.minY) && math.IsFinite(self.maxX) && math.IsFinite(self.maxY)
+	}
+
+	/// Returns the width (`maxX - minX`), or `0.0` if empty.
+	pub fun Width(self) -> F64 {
+		if self.IsEmpty() {
+			return 0.0
+		}
+		self.maxX - self.minX
+	}
+
+	/// Returns the height (`maxY - minY`), or `0.0` if empty.
+	pub fun Height(self) -> F64 {
+		if self.IsEmpty() {
+			return 0.0
+		}
+		self.maxY - self.minY
+	}
+
+	/// Returns the center coordinate of the box.
+	pub fun Center(self) -> Coord {
+		Coord{ x: (self.minX + self.maxX) * 0.5; y: (self.minY + self.maxY) * 0.5 }
+	}
+
+	/// Returns the planar area of the box, or `0.0` if empty.
+	pub fun Area(self) -> F64 {
+		if self.IsEmpty() {
+			return 0.0
+		}
+		(self.maxX - self.minX) * (self.maxY - self.minY)
+	}
+
+	/// Returns the half-perimeter `(width + height)` (useful for R-Tree split heuristics).
+	pub fun Margin(self) -> F64 {
+		if self.IsEmpty() {
+			return 0.0
+		}
+		self.maxX - self.minX + (self.maxY - self.minY)
+	}
+
+	/// Returns `true` if this box intersects `other` (including touching edges/corners).
+	pub fun Intersects(self, other: BBox) -> Bool {
+		if self.IsEmpty() || other.IsEmpty() {
+			return false
+		}
+		self.minX <= other.maxX && self.maxX >= other.minX && self.minY <= other.maxY && self.maxY >= other.minY
+	}
+
+	/// Returns `true` if this box contains coordinate `c` (inclusive of boundary).
+	pub fun Contains(self, c: Coord) -> Bool {
+		if self.IsEmpty() {
+			return false
+		}
+		c.x >= self.minX && c.x <= self.maxX && c.y >= self.minY && c.y <= self.maxY
+	}
+
+	/// Returns `true` if this box completely encloses `other` (inclusive of boundary).
+	pub fun ContainsBBox(self, other: BBox) -> Bool {
+		if self.IsEmpty() || other.IsEmpty() {
+			return false
+		}
+		other.minX >= self.minX && other.maxX <= self.maxX && other.minY >= self.minY && other.maxY <= self.maxY
+	}
+
+	/// Returns the smallest bounding box enclosing both `self` and `other`.
+	pub fun Expand(self, other: BBox) -> BBox {
+		if self.IsEmpty() {
+			return other
+		}
+		if other.IsEmpty() {
+			return self
+		}
+		BBox{
+			minX: if self.minX < other.minX {
+				self.minX
+			} else {
+				other.minX
+			}
+			minY: if self.minY < other.minY {
+				self.minY
+			} else {
+				other.minY
+			}
+			maxX: if self.maxX > other.maxX {
+				self.maxX
+			} else {
+				other.maxX
+			}
+			maxY: if self.maxY > other.maxY {
+				self.maxY
+			} else {
+				other.maxY
+			}
+		}
+	}
+
+	/// Returns the smallest bounding box enclosing `self` and coordinate `c`.
+	pub fun ExpandCoord(self, c: Coord) -> BBox {
+		if self.IsEmpty() {
+			return BBox.FromCoord(c)
+		}
+		BBox{
+			minX: if c.x < self.minX { c.x } else { self.minX }
+			minY: if c.y < self.minY { c.y } else { self.minY }
+			maxX: if c.x > self.maxX { c.x } else { self.maxX }
+			maxY: if c.y > self.maxY { c.y } else { self.maxY }
+		}
+	}
+
+	/// Expands all sides outward by `delta` (clamped if `delta < 0`).
+	pub fun ExpandBy(self, delta: F64) -> BBox {
+		if self.IsEmpty() {
+			return self
+		}
+		BBox{
+			minX: self.minX - delta
+			minY: self.minY - delta
+			maxX: self.maxX + delta
+			maxY: self.maxY + delta
+		}
+	}
+
+	/// Returns the overlapping intersection box, or `.None` if disjoint.
+	pub fun Intersection(self, other: BBox) -> ?BBox {
+		if !self.Intersects(other) {
+			return .None
+		}
+		.Some(BBox{
+			minX: if self.minX > other.minX {
+				self.minX
+			} else {
+				other.minX
+			}
+			minY: if self.minY > other.minY {
+				self.minY
+			} else {
+				other.minY
+			}
+			maxX: if self.maxX < other.maxX {
+				self.maxX
+			} else {
+				other.maxX
+			}
+			maxY: if self.maxY < other.maxY {
+				self.maxY
+			} else {
+				other.maxY
+			}
+		})
+	}
+
+	/// Returns the squared Euclidean minimum distance from `p` to this box (`0.0` if inside).
+	pub fun MinDistSq(self, p: Coord) -> F64 {
+		let dx = if p.x < self.minX {
+			self.minX - p.x
+		} else if p.x > self.maxX {
+			p.x - self.maxX
+		} else {
+			0.0
+		}
+		let dy = if p.y < self.minY {
+			self.minY - p.y
+		} else if p.y > self.maxY {
+			p.y - self.maxY
+		} else {
+			0.0
+		}
+		dx * dx + dy * dy
+	}
+
+	/// Returns the Euclidean minimum distance from `p` to this box (`0.0` if inside).
+	pub fun MinDist(self, p: Coord) -> F64 {
+		math.Sqrt(self.MinDistSq(p))
+	}
+
+	/// Returns the area increase needed to enlarge `self` to include `other`.
+	pub fun EnlargementArea(self, other: BBox) -> F64 {
+		self.Expand(other).Area() - self.Area()
+	}
+}
+
+def BBox: Eq {
+	pub fun Eq(self, other: BBox) -> Bool {
+		self.minX == other.minX && self.minY == other.minY && self.maxX == other.maxX && self.maxY == other.maxY
+	}
+}
+
+/// A 0-dimensional point geometry.
+pub struct Point {
+	pub coord: Coord
+}
+
+def Point {
+	/// Creates a `Point` from `(x, y)`.
+	pub fun New(x: F64, y: F64) -> Point {
+		Point{ coord: Coord.New(x, y) }
+	}
+
+	/// Creates a `Point` from an existing `Coord`.
+	pub fun FromCoord(c: Coord) -> Point {
+		Point{ coord: c }
+	}
+
+	/// Creates a `Point` from `(lon, lat)` in degrees.
+	pub fun FromLonLat(lon: F64, lat: F64) -> Point {
+		Point{ coord: Coord.FromLonLat(lon, lat) }
+	}
+
+	/// Returns the bounding box of this point.
+	pub fun BBox(self) -> BBox {
+		BBox.FromCoord(self.coord)
+	}
+}
+
+def Point: Eq {
+	pub fun Eq(self, other: Point) -> Bool {
+		self.coord == other.coord
+	}
+}
+
+/// A 1-dimensional piecewise-linear curve defined by an ordered sequence of coordinates.
+pub struct LineString {
+	pub coords: List[Coord]
+}
+
+def LineString {
+	/// Creates a `LineString` from a list of coordinates.
+	pub fun New(coords: List[Coord]) -> LineString {
+		LineString{ coords: coords }
+	}
+
+	/// Creates an empty `LineString`.
+	pub fun Empty() -> LineString {
+		LineString{ coords: [] }
+	}
+
+	/// Returns the number of vertices.
+	pub fun Len(self) -> I64 {
+		self.coords.Len()
+	}
+
+	/// Returns `true` if there are no vertices.
+	pub fun IsEmpty(self) -> Bool {
+		self.coords.Len() == 0
+	}
+
+	/// Returns `true` if the line has at least 4 coordinates and its first and last vertices coincide.
+	pub fun IsClosed(self) -> Bool {
+		let n = self.coords.Len()
+		n >= 4 && self.coords[0] == self.coords[n - 1]
+	}
+
+	/// Returns the bounding box of this line string, or `.None` if empty.
+	pub fun BBox(self) -> ?BBox {
+		BBox.FromCoords(self.coords.AsSlice())
+	}
+
+	/// Returns the Euclidean planar length of this line string.
+	pub fun Length(self) -> F64 {
+		let n = self.coords.Len()
+		if n < 2 {
+			return 0.0
+		}
+		var total = 0.0
+		var i: I64 = 1
+		for i < n {
+			total += self.coords[i - 1].Dist(self.coords[i])
+			i += 1
+		}
+		total
+	}
+}
+
+/// A 2-dimensional planar polygon with an exterior linear ring and zero or more interior holes.
+pub struct Polygon {
+	pub exterior: List[Coord]
+	pub holes: List[List[Coord]]
+}
+
+def Polygon {
+	/// Creates a `Polygon` with an exterior ring and no holes.
+	pub fun New(exterior: List[Coord]) -> Polygon {
+		Polygon{ exterior: exterior; holes: [] }
+	}
+
+	/// Creates a `Polygon` with an exterior ring and interior holes.
+	pub fun WithHoles(exterior: List[Coord], holes: List[List[Coord]]) -> Polygon {
+		Polygon{ exterior: exterior; holes: holes }
+	}
+
+	/// Creates an empty `Polygon`.
+	pub fun Empty() -> Polygon {
+		Polygon{ exterior: []; holes: [] }
+	}
+
+	/// Returns `true` if the exterior ring is empty.
+	pub fun IsEmpty(self) -> Bool {
+		self.exterior.Len() == 0
+	}
+
+	/// Returns the number of interior holes.
+	pub fun HoleCount(self) -> I64 {
+		self.holes.Len()
+	}
+
+	/// Returns the bounding box of the polygon, or `.None` if empty.
+	pub fun BBox(self) -> ?BBox {
+		var acc = BBox.Empty()
+		match BBox.FromCoords(self.exterior.AsSlice()) {
+			.Some(b) => {
+				acc = acc.Expand(b)
+			}
+			.None => {}
+		}
+		var i: I64 = 0
+		for i < self.holes.Len() {
+			match BBox.FromCoords(self.holes[i].AsSlice()) {
+				.Some(b) => {
+					acc = acc.Expand(b)
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		if acc.IsEmpty() { .None } else { .Some(acc) }
+	}
+}
+
+/// A homogeneous collection of `Point` geometries.
+pub struct MultiPoint {
+	pub points: List[Point]
+}
+
+def MultiPoint {
+	/// Creates a `MultiPoint`.
+	pub fun New(points: List[Point]) -> MultiPoint {
+		MultiPoint{ points: points }
+	}
+
+	/// Creates an empty `MultiPoint`.
+	pub fun Empty() -> MultiPoint {
+		MultiPoint{ points: [] }
+	}
+
+	/// Returns the number of points.
+	pub fun Len(self) -> I64 {
+		self.points.Len()
+	}
+
+	/// Returns `true` if empty.
+	pub fun IsEmpty(self) -> Bool {
+		self.points.Len() == 0
+	}
+
+	/// Returns the enclosing bounding box, or `.None` if empty.
+	pub fun BBox(self) -> ?BBox {
+		if self.points.Len() == 0 {
+			return .None
+		}
+		var acc = self.points[0].BBox()
+		var i: I64 = 1
+		for i < self.points.Len() {
+			acc = acc.ExpandCoord(self.points[i].coord)
+			i += 1
+		}
+		.Some(acc)
+	}
+}
+
+/// A homogeneous collection of `LineString` geometries.
+pub struct MultiLineString {
+	pub lines: List[LineString]
+}
+
+def MultiLineString {
+	/// Creates a `MultiLineString`.
+	pub fun New(lines: List[LineString]) -> MultiLineString {
+		MultiLineString{ lines: lines }
+	}
+
+	/// Creates an empty `MultiLineString`.
+	pub fun Empty() -> MultiLineString {
+		MultiLineString{ lines: [] }
+	}
+
+	/// Returns the number of line strings.
+	pub fun Len(self) -> I64 {
+		self.lines.Len()
+	}
+
+	/// Returns `true` if empty.
+	pub fun IsEmpty(self) -> Bool {
+		self.lines.Len() == 0
+	}
+
+	/// Returns the enclosing bounding box, or `.None` if all constituent lines are empty.
+	pub fun BBox(self) -> ?BBox {
+		var acc = BBox.Empty()
+		var i: I64 = 0
+		for i < self.lines.Len() {
+			match self.lines[i].BBox() {
+				.Some(b) => {
+					acc = acc.Expand(b)
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		if acc.IsEmpty() { .None } else { .Some(acc) }
+	}
+}
+
+/// A homogeneous collection of `Polygon` geometries.
+pub struct MultiPolygon {
+	pub polygons: List[Polygon]
+}
+
+def MultiPolygon {
+	/// Creates a `MultiPolygon`.
+	pub fun New(polygons: List[Polygon]) -> MultiPolygon {
+		MultiPolygon{ polygons: polygons }
+	}
+
+	/// Creates an empty `MultiPolygon`.
+	pub fun Empty() -> MultiPolygon {
+		MultiPolygon{ polygons: [] }
+	}
+
+	/// Returns the number of polygons.
+	pub fun Len(self) -> I64 {
+		self.polygons.Len()
+	}
+
+	/// Returns `true` if empty.
+	pub fun IsEmpty(self) -> Bool {
+		self.polygons.Len() == 0
+	}
+
+	/// Returns the enclosing bounding box, or `.None` if all constituent polygons are empty.
+	pub fun BBox(self) -> ?BBox {
+		var acc = BBox.Empty()
+		var i: I64 = 0
+		for i < self.polygons.Len() {
+			match self.polygons[i].BBox() {
+				.Some(b) => {
+					acc = acc.Expand(b)
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		if acc.IsEmpty() { .None } else { .Some(acc) }
+	}
+}
+
+/// OGC Simple Features / RFC 7946 tagged geometry union.
+pub enum Geometry {
+	Point(Point)
+	LineString(LineString)
+	Polygon(Polygon)
+	MultiPoint(MultiPoint)
+	MultiLineString(MultiLineString)
+	MultiPolygon(MultiPolygon)
+	GeometryCollection(List[Geometry])
+}
+
+def Geometry {
+	/// Returns the canonical OGC/GeoJSON geometry type name.
+	pub fun TypeName(self) -> String {
+		match self {
+			.Point(_) => "Point"
+			.LineString(_) => "LineString"
+			.Polygon(_) => "Polygon"
+			.MultiPoint(_) => "MultiPoint"
+			.MultiLineString(_) => "MultiLineString"
+			.MultiPolygon(_) => "MultiPolygon"
+			.GeometryCollection(_) => "GeometryCollection"
+		}
+	}
+
+	/// Returns `true` if this geometry contains no coordinates.
+	pub fun IsEmpty(self) -> Bool {
+		match self {
+			.Point(_) => false
+			.LineString(ls) => ls.IsEmpty()
+			.Polygon(p) => p.IsEmpty()
+			.MultiPoint(mp) => mp.IsEmpty()
+			.MultiLineString(mls) => mls.IsEmpty()
+			.MultiPolygon(mp) => mp.IsEmpty()
+			.GeometryCollection(items) => {
+				var i: I64 = 0
+				for i < items.Len() {
+					if !items[i].IsEmpty() {
+						return false
+					}
+					i += 1
+				}
+				true
+			}
+		}
+	}
+
+	/// Computes the bounding box enclosing this geometry, or `.None` if empty.
+	pub fun BBox(self) -> ?BBox {
+		match self {
+			.Point(p) => .Some(p.BBox())
+			.LineString(ls) => ls.BBox()
+			.Polygon(p) => p.BBox()
+			.MultiPoint(mp) => mp.BBox()
+			.MultiLineString(mls) => mls.BBox()
+			.MultiPolygon(mp) => mp.BBox()
+			.GeometryCollection(items) => {
+				var acc = BBox.Empty()
+				var i: I64 = 0
+				for i < items.Len() {
+					match items[i].BBox() {
+						.Some(b) => {
+							acc = acc.Expand(b)
+						}
+						.None => {}
+					}
+					i += 1
+				}
+				if acc.IsEmpty() { .None } else { .Some(acc) }
+			}
+		}
+	}
+}
+
+/// An RFC 7946 GeoJSON Feature pairing an optional geometry with arbitrary JSON properties.
+pub struct Feature {
+	pub id: ?String
+	pub geometry: ?Geometry
+	pub properties: Map[String, json.Value]
+	pub bbox: ?BBox
+}
+
+def Feature {
+	/// Creates a `Feature` with a geometry and empty properties map.
+	pub fun New(geometry: ?Geometry) -> Feature {
+		Feature{
+			id: .None
+			geometry: geometry
+			properties: Map[String, json.Value].New()
+			bbox: .None
+		}
+	}
+
+	/// Creates a `Feature` with an explicit identifier, geometry, and properties.
+	pub fun WithProperties(id: ?String, geometry: ?Geometry, properties: Map[String, json.Value]) -> Feature {
+		Feature{
+			id: id
+			geometry: geometry
+			properties: properties
+			bbox: .None
+		}
+	}
+
+	/// Computes the bounding box from the explicit `bbox` or the underlying `geometry`.
+	pub fun ComputeBBox(self) -> ?BBox {
+		match self.bbox {
+			.Some(b) => .Some(b)
+			.None => {
+				match self.geometry {
+					.Some(g) => g.BBox()
+					.None => .None
+				}
+			}
+		}
+	}
+}
+
+/// An RFC 7946 GeoJSON FeatureCollection.
+pub struct FeatureCollection {
+	pub features: List[Feature]
+	pub bbox: ?BBox
+}
+
+def FeatureCollection {
+	/// Creates a `FeatureCollection` from a list of features.
+	pub fun New(features: List[Feature]) -> FeatureCollection {
+		FeatureCollection{ features: features; bbox: .None }
+	}
+
+	/// Creates an empty `FeatureCollection`.
+	pub fun Empty() -> FeatureCollection {
+		FeatureCollection{ features: []; bbox: .None }
+	}
+
+	/// Returns the number of features.
+	pub fun Len(self) -> I64 {
+		self.features.Len()
+	}
+
+	/// Returns `true` if there are no features.
+	pub fun IsEmpty(self) -> Bool {
+		self.features.Len() == 0
+	}
+
+	/// Computes the bounding box enclosing all features, or `.None` if empty.
+	pub fun ComputeBBox(self) -> ?BBox {
+		match self.bbox {
+			.Some(b) => return .Some(b)
+			.None => {}
+		}
+		var acc = BBox.Empty()
+		var i: I64 = 0
+		for i < self.features.Len() {
+			match self.features[i].ComputeBBox() {
+				.Some(b) => {
+					acc = acc.Expand(b)
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		if acc.IsEmpty() { .None } else { .Some(acc) }
+	}
+}

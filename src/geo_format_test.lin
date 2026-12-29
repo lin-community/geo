@@ -1,0 +1,271 @@
+//! Round-trip and adversarial malformed-input tests for WKT, RFC 7946 GeoJSON, and ISO/OGC WKB.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.json
+import std.testing
+
+fun BuildComplexFixtures() -> List[Geometry] {
+	let pt = Geometry.Point(Point.New(-122.4194, 37.7749))
+	let ls = Geometry.LineString(LineString.New([Coord.New(0.0, 0.0), Coord.New(1.5, 2.25), Coord.New(-3.75, 4.5)]))
+	let poly = Geometry.Polygon(Polygon.WithHoles(
+		[
+			Coord.New(0.0, 0.0), Coord.New(20.0, 0.0), Coord.New(20.0, 20.0), Coord.New(0.0, 20.0),
+			Coord.New(0.0, 0.0),
+		],
+		[
+			[
+				Coord.New(4.0, 4.0), Coord.New(4.0, 8.0), Coord.New(8.0, 8.0), Coord.New(8.0, 4.0),
+				Coord.New(4.0, 4.0),
+			],
+		],
+	))
+	let mp = Geometry.MultiPoint(MultiPoint.New([Point.New(1.0, 2.0), Point.New(3.0, 4.0)]))
+	let mls = Geometry.MultiLineString(MultiLineString.New([
+		LineString.New([Coord.New(0.0, 0.0), Coord.New(1.0, 1.0)]),
+		LineString.New([Coord.New(2.0, 3.0), Coord.New(4.0, 5.0)]),
+	]))
+	let mpoly = Geometry.MultiPolygon(MultiPolygon.New([
+		Polygon.New([
+			Coord.New(0.0, 0.0), Coord.New(2.0, 0.0), Coord.New(2.0, 2.0), Coord.New(0.0, 2.0),
+			Coord.New(0.0, 0.0),
+		]),
+		Polygon.New([
+			Coord.New(10.0, 10.0), Coord.New(12.0, 10.0), Coord.New(12.0, 12.0),
+			Coord.New(10.0, 12.0), Coord.New(10.0, 10.0),
+		]),
+	]))
+	let gc = Geometry.GeometryCollection([pt, ls, poly])
+	[pt, ls, poly, mp, mls, mpoly, gc]
+}
+
+@Test
+fun TestWktRoundTripAndMalformedInputs(t: ^testing.Test) {
+	let fixtures = BuildComplexFixtures()
+	var i: I64 = 0
+	for i < fixtures.Len() {
+		let wkt1 = ToWkt(fixtures[i])
+		let parsed = t.AssertOk(ParseWkt(wkt1))
+		let wkt2 = ToWkt(parsed)
+		t.Equal(wkt1, wkt2)
+		i += 1
+	}
+
+	// Unparenthesized MULTIPOINT, mixed case, scientific notation, EMPTY variants
+	let mpFlat = t.AssertOk(ParseWkt("multipoint (1e1 2.5e-1, -3 4)"))
+	t.Equal(ToWkt(mpFlat), "MULTIPOINT ((10 0.25), (-3 4))")
+
+	let emptyLine = t.AssertOk(ParseWkt("  LINESTRING EMPTY  "))
+	t.Equal(ToWkt(emptyLine), "LINESTRING EMPTY")
+	let emptyPoly = t.AssertOk(ParseWkt("POLYGON EMPTY"))
+	t.Equal(ToWkt(emptyPoly), "POLYGON EMPTY")
+	let emptyGc = t.AssertOk(ParseWkt("GEOMETRYCOLLECTION EMPTY"))
+	t.Equal(ToWkt(emptyGc), "GEOMETRYCOLLECTION EMPTY")
+
+	// Malformed WKT inputs fail closed
+	_ = t.AssertErr(ParseWkt(""))
+	_ = t.AssertErr(ParseWkt("CIRCLE (0 0 1)"))
+	_ = t.AssertErr(ParseWkt("POINT (1 2) EXTRA"))
+	_ = t.AssertErr(ParseWkt("POINT (1)"))
+	_ = t.AssertErr(ParseWkt("POINT EMPTY"))
+	_ = t.AssertErr(ParseWkt("POLYGON ((0 0, 1 0, 0 0))")) // < 4 coords
+	_ = t.AssertErr(ParseWkt("POLYGON ((0 0, 1 0, 1 1, 0 1))")) // unclosed ring
+	_ = t.AssertErr(ParseWkt("LINESTRING (0 0, 1 2"))
+
+	// Nesting depth bomb (> 64)
+	let sb = StringBuilder.WithCapacity(2048)
+	var d: I64 = 0
+	for d < 70 {
+		sb.Append("GEOMETRYCOLLECTION(")
+		d += 1
+	}
+	sb.Append("POINT(0 0)")
+	d = 0
+	for d < 70 {
+		sb.AppendByte(b')')
+		d += 1
+	}
+	let depthErr = t.AssertErr(ParseWkt(sb.Build()))
+	t.Equal(depthErr.kind, .DepthExceeded)
+}
+
+@Test
+fun TestGeoJsonRoundTripAndMalformedInputs(t: ^testing.Test) {
+	let fixtures = BuildComplexFixtures()
+	var i: I64 = 0
+	for i < fixtures.Len() {
+		let gj = GeometryToGeoJson(fixtures[i])
+		let parsed = t.AssertOk(ParseGeoJsonGeometry(gj))
+		t.Equal(ToWkt(parsed), ToWkt(fixtures[i]))
+		i += 1
+	}
+
+	// Feature & FeatureCollection round-trip with properties, id, bbox, and null geometry
+	let props = Map[String, json.Value].New()
+	props.Set("city", .Str("Tokyo"))
+	props.Set("pop", .Int(14000000))
+	let f1 = Feature{
+		id: .Some("city-1")
+		geometry: .Some(.Point(Point.FromLonLat(139.6917, 35.6895)))
+		properties: props
+		bbox: .Some(BBox.New(139.0, 35.0, 140.0, 36.0))
+	}
+	let f2 = Feature.New(.None)
+	let fc = FeatureCollection{ features: [f1, f2]; bbox: .Some(BBox.New(139.0, 35.0, 140.0, 36.0)) }
+	let fcJson = FeatureCollectionToGeoJson(fc)
+	let parsedFc = t.AssertOk(ParseGeoJsonFeatureCollection(fcJson))
+	t.Equal(parsedFc.Len(), 2)
+	t.Equal(t.AssertSome(parsedFc.features[0].id), "city-1")
+	t.Equal(t.AssertSome(parsedFc.features[0].properties.Get("city")).AsStr() ?? "", "Tokyo")
+	t.Assert(parsedFc.features[1].geometry == .None)
+	t.Equal(t.AssertSome(parsedFc.bbox), BBox.New(139.0, 35.0, 140.0, 36.0))
+
+	// Top-level dispatch ParseGeoJson + 3D position [lon, lat, alt]
+	match t.AssertOk(ParseGeoJson(#"{"type":"Point","coordinates":[10.5,20.25,100.0]}"#)) {
+		.Geometry(.Point(p)) => t.Equal(p.coord, Coord.New(10.5, 20.25))
+		_ => t.Fail("expected Geometry.Point")
+	}
+
+	// Malformed GeoJSON inputs
+	_ = t.AssertErr(ParseGeoJson("{bad json"))
+	_ = t.AssertErr(ParseGeoJson(#"{"type":"Unknown","coordinates":[0,0]}"#))
+	_ = t.AssertErr(ParseGeoJsonGeometry(#"{"type":"Point","coordinates":[1.0]}"#))
+	_ = t.AssertErr(ParseGeoJsonGeometry(#"{"type":"Point","coordinates":["x",2]}"#))
+	_ = t.AssertErr(ParseGeoJsonFeature(#"{"type":"Feature","geometry":null}"#)) // missing properties
+	_ = t.AssertErr(ParseGeoJsonFeature(#"{"type":"Feature","geometry":null,"properties":{},"bbox":[1,2,3]}"#))
+	_ = t.AssertErr(ParseGeoJsonGeometry(#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1]]]}"#)) // unclosed
+
+	// GeoJSON nesting depth bomb (> 64)
+	let gsb = StringBuilder.WithCapacity(4096)
+	var gd: I64 = 0
+	for gd < 70 {
+		gsb.Append(#"{"type":"GeometryCollection","geometries":["#)
+		gd += 1
+	}
+	gsb.Append(#"{"type":"Point","coordinates":[0,0]}"#)
+	gd = 0
+	for gd < 70 {
+		gsb.Append("]}")
+		gd += 1
+	}
+	t.Equal(t.AssertErr(ParseGeoJsonGeometry(gsb.Build())).kind, .DepthExceeded)
+}
+
+@Test
+fun TestWkbRoundTripEndiannessAndSecurityBounds(t: ^testing.Test) {
+	// Known OGC WKB little-endian hex for POINT (1 2)
+	let knownHex = "0101000000000000000000F03F0000000000000040"
+	let knownGeom = t.AssertOk(ParseWkbHex(knownHex))
+	match knownGeom {
+		.Point(p) => {
+			t.Assert(math.Abs(p.coord.x - 1.0) < 1e-12)
+			t.Assert(math.Abs(p.coord.y - 2.0) < 1e-12)
+		}
+		_ => t.Fail("expected Point(1, 2)")
+	}
+	t.Equal(ToWkbHex(knownGeom, .LittleEndian), knownHex)
+
+	// Round-trip all 7 geometry types in BOTH LittleEndian and BigEndian
+	let fixtures = BuildComplexFixtures()
+	var i: I64 = 0
+	for i < fixtures.Len() {
+		let leBytes = ToWkbLE(fixtures[i])
+		let leBack = t.AssertOk(ParseWkb(leBytes.AsSlice()))
+		t.Equal(ToWkt(leBack), ToWkt(fixtures[i]))
+
+		let beBytes = ToWkbBE(fixtures[i])
+		let beBack = t.AssertOk(ParseWkb(beBytes.AsSlice()))
+		t.Equal(ToWkt(beBack), ToWkt(fixtures[i]))
+
+		let hex = ToWkbHex(fixtures[i], .BigEndian)
+		let hexBack = t.AssertOk(ParseWkbHex(hex))
+		t.Equal(ToWkt(hexBack), ToWkt(fixtures[i]))
+		i += 1
+	}
+
+	// Adversarial fail-closed WKB tests:
+	// 1. Empty buffer
+	let emptyBytes: List[U8] = []
+	let emptyErr = t.AssertErr(ParseWkb(emptyBytes.AsSlice()))
+	t.Equal(emptyErr.kind, .BufferTooShort)
+
+	// 2. Invalid byte order (0x02)
+	let badOrder: List[U8] = [0x02u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+	t.Equal(t.AssertErr(ParseWkb(badOrder.AsSlice())).kind, .InvalidWkb)
+
+	// 3. Unknown geometry type (99)
+	let badType: List[U8] = [0x01u8, 99u8, 0x00u8, 0x00u8, 0x00u8]
+	t.Equal(t.AssertErr(ParseWkb(badType.AsSlice())).kind, .InvalidWkb)
+
+	// 4. Truncated Point (missing 8 bytes)
+	let truncPt: List[U8] = [
+		0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	]
+	t.Equal(t.AssertErr(ParseWkb(truncPt.AsSlice())).kind, .BufferTooShort)
+
+	// 5. OOM bomb: LineString claiming 0xFFFFFFFF points in a 9-byte buffer
+	let oomLine: List[U8] = [0x01u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+	t.Equal(t.AssertErr(ParseWkb(oomLine.AsSlice())).kind, .BufferTooShort)
+
+	// 6. OOM bomb: MultiPoint claiming 0x7FFFFFFF points in a 9-byte buffer
+	let oomMp: List[U8] = [0x01u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8]
+	t.Equal(t.AssertErr(ParseWkb(oomMp.AsSlice())).kind, .BufferTooShort)
+
+	// 7. Trailing byte after valid Point
+	let withTrail = ToWkbLE(.Point(Point.New(1.0, 2.0)))
+	withTrail.Push(0x00u8)
+	t.Equal(t.AssertErr(ParseWkb(withTrail.AsSlice())).kind, .TrailingData)
+
+	// 8. Non-finite IEEE-754 NaN coordinate in Point
+	let nanPoint: List[U8] = [
+		0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+		0xF8u8, 0x7Fu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+	]
+	t.Equal(t.AssertErr(ParseWkb(nanPoint.AsSlice())).kind, .InvalidCoordinate)
+
+	// 9. Depth bomb: 70 nested GeometryCollections (each 9 bytes header + 1 child)
+	let depthBuf = List[U8].WithCapacity(700)
+	var d: I64 = 0
+	for d < 70 {
+		depthBuf.Push(0x01u8)
+		depthBuf.Push(0x07u8)
+		depthBuf.Push(0x00u8)
+		depthBuf.Push(0x00u8)
+		depthBuf.Push(0x00u8)
+		depthBuf.Push(0x01u8)
+		depthBuf.Push(0x00u8)
+		depthBuf.Push(0x00u8)
+		depthBuf.Push(0x00u8)
+		d += 1
+	}
+	let ptBytes = ToWkbLE(.Point(Point.New(0.0, 0.0)))
+	depthBuf.AppendSlice(ptBytes.AsSlice())
+	t.Equal(t.AssertErr(ParseWkb(depthBuf.AsSlice())).kind, .DepthExceeded)
+
+	// 10. Malformed hex
+	_ = t.AssertErr(ParseWkbHex("010"))
+	_ = t.AssertErr(ParseWkbHex("ZZZZ"))
+
+	// 11. Wrong child type inside MultiPoint (contains a LineString instead of a Point)
+	let wrongChild = List[U8].WithCapacity(64)
+	wrongChild.Push(0x01u8)
+	wrongChild.Push(0x04u8)
+	wrongChild.Push(0x00u8)
+	wrongChild.Push(0x00u8)
+	wrongChild.Push(0x00u8)
+	wrongChild.Push(0x01u8)
+	wrongChild.Push(0x00u8)
+	wrongChild.Push(0x00u8)
+	wrongChild.Push(0x00u8)
+	let childLs = ToWkbLE(.LineString(LineString.New([Coord.New(0.0, 0.0), Coord.New(1.0, 1.0)])))
+	wrongChild.AppendSlice(childLs.AsSlice())
+	t.Equal(t.AssertErr(ParseWkb(wrongChild.AsSlice())).kind, .InvalidWkb)
+
+	// 12. +Infinity coordinate in Point
+	let infPoint: List[U8] = [
+		0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+		0xF0u8, 0x7Fu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+	]
+	t.Equal(t.AssertErr(ParseWkb(infPoint.AsSlice())).kind, .InvalidCoordinate)
+}

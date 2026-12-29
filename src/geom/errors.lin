@@ -1,0 +1,86 @@
+//! Structured error types for `geo`.
+
+/// Category of a `GeoError`.
+pub enum GeoErrorKind {
+	InvalidGeometry
+	InvalidCoordinate
+	InvalidWkt
+	InvalidGeoJson
+	InvalidWkb
+	InvalidGeohash
+	BufferTooShort
+	DepthExceeded
+	TrailingData
+}
+
+def GeoErrorKind: Eq {
+	pub fun Eq(self, other: GeoErrorKind) -> Bool {
+		self.Code() == other.Code()
+	}
+}
+
+def GeoErrorKind {
+	/// Returns a stable numeric discriminant for this error kind.
+	pub fun Code(self) -> I64 {
+		match self {
+			.InvalidGeometry => 1
+			.InvalidCoordinate => 2
+			.InvalidWkt => 3
+			.InvalidGeoJson => 4
+			.InvalidWkb => 5
+			.InvalidGeohash => 6
+			.BufferTooShort => 7
+			.DepthExceeded => 8
+			.TrailingData => 9
+		}
+	}
+
+	/// Returns a short label describing this error kind.
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidGeometry => "InvalidGeometry"
+			.InvalidCoordinate => "InvalidCoordinate"
+			.InvalidWkt => "InvalidWkt"
+			.InvalidGeoJson => "InvalidGeoJson"
+			.InvalidWkb => "InvalidWkb"
+			.InvalidGeohash => "InvalidGeohash"
+			.BufferTooShort => "BufferTooShort"
+			.DepthExceeded => "DepthExceeded"
+			.TrailingData => "TrailingData"
+		}
+	}
+}
+
+/// Error returned by parsing, projection, and geometry validation routines.
+pub struct GeoError {
+	pub kind: GeoErrorKind
+	pub offset: I64
+	pub message: String
+}
+
+def GeoError {
+	/// Creates a new `GeoError` with an optional byte/character offset (`-1` if not applicable).
+	pub fun New(kind: GeoErrorKind, message: String) -> GeoError {
+		GeoError{ kind: kind; offset: -1; message: message }
+	}
+
+	/// Creates a new `GeoError` located at `offset`.
+	pub fun At(kind: GeoErrorKind, offset: I64, message: String) -> GeoError {
+		GeoError{ kind: kind; offset: offset; message: message }
+	}
+}
+
+def GeoError: ToString {
+	/// Formats this error as a human-readable message.
+	pub fun ToString(self) -> String {
+		let sb = StringBuilder.WithCapacity(64)
+		sb.Append(self.kind.ToString())
+		if self.offset >= 0 {
+			sb.Append(" at offset ")
+			sb.AppendI64(self.offset)
+		}
+		sb.Append(": ")
+		sb.Append(self.message)
+		sb.Build()
+	}
+}

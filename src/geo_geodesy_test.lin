@@ -1,0 +1,177 @@
+//! Unit tests for WGS84 geodesy, Haversine, Vincenty (including antipodal fallback),
+//! spherical polygon area, Web Mercator projection, and Geohash.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+@Test
+fun TestKnownCityDistancesHaversineAndVincenty(t: ^testing.Test) {
+	// London (-0.1276, 51.5072) to New York (-74.0060, 40.7128): WGS84 exact = 5,585,253.77 m
+	let london = Coord.FromLonLat(-0.1276, 51.5072)
+	let nyc = Coord.FromLonLat(-74.0060, 40.7128)
+	let vLonNyc = VincentyInverse(london, nyc)
+	t.Assert(vLonNyc.converged)
+	t.Assert(math.Abs(vLonNyc.distanceM - 5585253.77) < 1.0)
+	let hLonNyc = HaversineDistance(london, nyc)
+	t.Assert(math.Abs(hLonNyc - vLonNyc.distanceM) / vLonNyc.distanceM < 0.006)
+
+	// Tokyo (139.6917, 35.6895) to Sydney (151.2093, -33.8688): WGS84 exact = 7,792,963.06 m
+	let tokyo = Coord.FromLonLat(139.6917, 35.6895)
+	let sydney = Coord.FromLonLat(151.2093, -33.8688)
+	let vTokSyd = VincentyDistance(tokyo, sydney)
+	t.Assert(math.Abs(vTokSyd - 7792963.06) < 1.0)
+
+	// 1 degree of longitude along the equator on WGS84 = pi * a / 180 = 111,319.49079 m
+	let eq0 = Coord.FromLonLat(0.0, 0.0)
+	let eq1 = Coord.FromLonLat(1.0, 0.0)
+	let vEq = VincentyDistance(eq0, eq1)
+	t.Assert(math.Abs(vEq - 111319.4908) < 0.05)
+
+	// Symmetry and zero distance
+	t.Assert(math.Abs(VincentyDistance(london, london)) < 1e-9)
+	t.Assert(math.Abs(VincentyDistance(london, nyc) - VincentyDistance(nyc, london)) < 1e-6)
+}
+
+@Test
+fun TestVincentyAntipodalFallback(t: ^testing.Test) {
+	// Exact equatorial antipodes: exact WGS84 meridian half-circumference ~ 20,003,931.46 m
+	let a = Coord.FromLonLat(0.0, 0.0)
+	let b = Coord.FromLonLat(180.0, 0.0)
+	let res = VincentyInverse(a, b)
+	t.Assert(math.IsFinite(res.distanceM))
+	t.Assert(math.Abs(res.distanceM - 20003931.46) < 50.0)
+
+	// Near-antipodal pair that breaks classical Vincenty
+	let nearA = Coord.FromLonLat(0.0, 0.0)
+	let nearB = Coord.FromLonLat(179.99, 0.01)
+	let nearRes = VincentyInverse(nearA, nearB)
+	t.Assert(math.IsFinite(nearRes.distanceM))
+	t.Assert(nearRes.distanceM > 19900000.0 && nearRes.distanceM < 20050000.0)
+
+	// North Pole to South Pole
+	let poleDist = VincentyDistance(Coord.FromLonLat(0.0, 90.0), Coord.FromLonLat(0.0, -90.0))
+	t.Assert(math.IsFinite(poleDist))
+	t.Assert(math.Abs(poleDist - 20003931.46) < 50.0)
+}
+
+@Test
+fun TestBearingsDestinationMidpointAndVincentyDirect(t: ^testing.Test) {
+	let origin = Coord.FromLonLat(116.4074, 39.9042) // Beijing
+	let dest = DestinationPoint(origin, 90.0, 100000.0) // 100 km due East initially
+	let dBack = HaversineDistance(origin, dest)
+	t.Assert(math.Abs(dBack - 100000.0) < 0.05)
+	let brg = InitialBearing(origin, dest)
+	t.Assert(math.Abs(brg - 90.0) < 1e-4)
+
+	// Vincenty direct <-> inverse round-trip to sub-millimeter precision
+	let vDest = VincentyDirect(origin, 42.5, 500000.0)
+	let vInv = VincentyInverse(origin, vDest)
+	t.Assert(vInv.converged)
+	t.Assert(math.Abs(vInv.distanceM - 500000.0) < 0.01)
+	t.Assert(math.Abs(vInv.initialBearingDeg - 42.5) < 1e-5)
+
+	// Geodesic midpoint is equidistant to both endpoints
+	let sf = Coord.FromLonLat(-122.4194, 37.7749)
+	let tokyo = Coord.FromLonLat(139.6917, 35.6895)
+	let mid = GeodesicMidpoint(sf, tokyo)
+	let d1 = HaversineDistance(sf, mid)
+	let d2 = HaversineDistance(mid, tokyo)
+	t.Assert(math.Abs(d1 - d2) < 1.0)
+	t.Assert(math.Abs(d1 + d2 - HaversineDistance(sf, tokyo)) < 1.0)
+}
+
+@Test
+fun TestSphericalPolygonAreaAndLineLength(t: ^testing.Test) {
+	// Earth octant: (0,0) -> (90,0) -> (0,90) -> (0,0) has exact area (pi/2) * R^2
+	let octant = [
+		Coord.FromLonLat(0.0, 0.0), Coord.FromLonLat(90.0, 0.0), Coord.FromLonLat(0.0, 90.0),
+		Coord.FromLonLat(0.0, 0.0),
+	]
+	let expectedOctant = math.HALF_PI * WGS84_AUTHALIC_RADIUS_M * WGS84_AUTHALIC_RADIUS_M
+	let octArea = SphericalRingSignedArea(octant.AsSlice())
+	t.Assert(octArea > 0.0)
+	t.Assert(math.Abs(octArea - expectedOctant) / expectedOctant < 1e-9)
+
+	// 1 deg x 1 deg square at equator (~12,308.77 km^2)
+	let eqOuter = [
+		Coord.FromLonLat(0.0, 0.0), Coord.FromLonLat(1.0, 0.0), Coord.FromLonLat(1.0, 1.0),
+		Coord.FromLonLat(0.0, 1.0), Coord.FromLonLat(0.0, 0.0),
+	]
+	let eqHole = [
+		Coord.FromLonLat(0.25, 0.25), Coord.FromLonLat(0.75, 0.25), Coord.FromLonLat(0.75, 0.75),
+		Coord.FromLonLat(0.25, 0.75), Coord.FromLonLat(0.25, 0.25),
+	]
+	let outerArea = SphericalRingArea(eqOuter.AsSlice())
+	let holeArea = SphericalRingArea(eqHole.AsSlice())
+	t.Assert(math.Abs(outerArea - 1.230877e10) / 1.230877e10 < 0.005)
+	let polyArea = SphericalPolygonArea(Polygon.WithHoles(eqOuter, [eqHole]))
+	t.Assert(math.Abs(polyArea - (outerArea - holeArea)) < 1e-3)
+
+	// Spherical line length along equator: 2 deg ~ 222.39 km on mean sphere
+	let line = LineString.New([Coord.FromLonLat(0.0, 0.0), Coord.FromLonLat(1.0, 0.0), Coord.FromLonLat(2.0, 0.0)])
+	let lenM = SphericalLineLength(line)
+	let expectedLen = DegToRad(2.0) * EARTH_MEAN_RADIUS_M
+	t.Assert(math.Abs(lenM - expectedLen) < 1e-3)
+}
+
+@Test
+fun TestWebMercatorAndGeohash(t: ^testing.Test) {
+	// Web Mercator round-trip across global coordinates
+	let samples = [
+		Coord.FromLonLat(0.0, 0.0),
+		Coord.FromLonLat(-122.4194, 37.7749),
+		Coord.FromLonLat(139.6917, 35.6895),
+		Coord.FromLonLat(-58.3816, -34.6037),
+		Coord.FromLonLat(180.0, MERCATOR_MAX_LAT),
+		Coord.FromLonLat(-180.0, -MERCATOR_MAX_LAT),
+	]
+	var i: I64 = 0
+	for i < samples.Len() {
+		let orig = samples[i]
+		let proj = LonLatToWebMercator(orig)
+		let back = WebMercatorToLonLat(proj)
+		t.Assert(orig.ApproxEq(back, 1e-9))
+		i += 1
+	}
+
+	let maxCorner = LonLatToWebMercator(Coord.FromLonLat(180.0, MERCATOR_MAX_LAT))
+	t.Assert(math.Abs(maxCorner.x - MERCATOR_ORIGIN_SHIFT) < 1e-6)
+	t.Assert(math.Abs(maxCorner.y - MERCATOR_ORIGIN_SHIFT) < 1e-3)
+
+	let wgsBox = BBox.New(-10.0, 35.0, 20.0, 55.0)
+	let backBox = BBoxFromWebMercator(BBoxToWebMercator(wgsBox))
+	t.Assert(math.Abs(backBox.minX - wgsBox.minX) < 1e-9)
+	t.Assert(math.Abs(backBox.maxY - wgsBox.maxY) < 1e-9)
+
+	// Canonical Geohash vector: (lon=-5.60302734375, lat=42.60498046875) -> "ezs42"
+	let canonical = Coord.FromLonLat(-5.60302734375, 42.60498046875)
+	let gh = t.AssertOk(GeohashEncode(canonical, 5))
+	t.Equal(gh, "ezs42")
+	let decoded = t.AssertOk(GeohashDecode(gh))
+	t.Assert(decoded.bbox.Contains(canonical))
+	t.Assert(decoded.center.ApproxEq(canonical, 1e-6))
+
+	// Neighbors check: all 8 distinct and North->South returns original cell
+	let nb = t.AssertOk(GeohashNeighbors("ezs42"))
+	t.Equal(nb.north, "ezs48")
+	t.Equal(nb.south, "ezs40")
+	t.Equal(nb.east, "ezs43")
+	t.Equal(nb.west, "ezefr")
+	let backFromN = t.AssertOk(GeohashNeighbor(nb.north, .South))
+	t.Equal(backFromN, "ezs42")
+
+	// Antimeridian neighbor wrap
+	let amHash = t.AssertOk(GeohashEncode(Coord.FromLonLat(179.99, 10.0), 5))
+	let amEast = t.AssertOk(GeohashNeighbor(amHash, .East))
+	let amEastBox = t.AssertOk(GeohashDecode(amEast))
+	t.Assert(amEastBox.center.x < -179.0)
+
+	// Invalid Geohash inputs fail closed
+	_ = t.AssertErr(GeohashEncode(Coord.FromLonLat(0.0, 0.0), 0))
+	_ = t.AssertErr(GeohashEncode(Coord.FromLonLat(0.0, 0.0), 13))
+	_ = t.AssertErr(GeohashEncode(Coord.FromLonLat(181.0, 0.0), 5))
+	_ = t.AssertErr(GeohashDecode(""))
+	_ = t.AssertErr(GeohashDecode("ezs4a")) // 'a' is not in base32 geohash alphabet
+}

@@ -1,0 +1,339 @@
+//! Brute-force oracle and property tests for STR Bulk-Loaded and Dynamic `RTree[T]`,
+//! verifying `QueryBBox`, `NearestK`, `NearestKGeodesic`, `WithinRadius`, and `WithinRadiusGeodesic`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import core.sort
+import std.testing
+
+fun NextRandF64(var seed: U64) -> F64 {
+	seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+	(seed >> 11u64) as F64 / 9007199254740992.0
+}
+
+fun SortI64(var xs: List[I64]) {
+	sort.Sort[List[I64], I64](var xs)
+}
+
+fun SortF64(var xs: List[F64]) {
+	sort.SortBy[List[F64], F64](var xs, (a: F64, b: F64) => {
+		if a < b {
+			.Less
+		} else if a > b {
+			.Greater
+		} else {
+			.Equal
+		}
+	})
+}
+
+@Test
+fun TestRTreeBulkLoadAndDynamicInsertVsBruteForce(t: ^testing.Test) {
+	var seed: U64 = 0xCAFEBABE12345678u64
+	let count: I64 = 500
+	let entries = List[RTreeEntry[I64]].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		let x = NextRandF64(var seed) * 1000.0 - 500.0
+		let y = NextRandF64(var seed) * 1000.0 - 500.0
+		let w = NextRandF64(var seed) * 20.0
+		let h = NextRandF64(var seed) * 20.0
+		entries.Push(RTreeEntry[I64].New(BBox.New(x, y, x + w, y + h), i))
+		i += 1
+	}
+
+	// Build 1: STR Bulk-Loaded tree (small node capacity=6 to force deep multi-level STR tree)
+	let bulkTree = RTree[I64].BulkLoadWithMaxEntries(entries.AsSlice(), 6)
+	t.Equal(bulkTree.Len(), count)
+
+	// Build 2: Dynamically inserted tree (small node capacity=6 to exercise quadratic splits)
+	var dynTree = RTree[I64].WithMaxEntries(6)
+	i = 0
+	for i < count {
+		dynTree.Insert(entries[i].bbox, entries[i].item)
+		i += 1
+	}
+	t.Equal(dynTree.Len(), count)
+
+	// Build 3: Hybrid (STR bulk-load first 350, dynamic insert remaining 150)
+	var hybridTree = RTree[I64].BulkLoadWithMaxEntries(entries[0..350], 8)
+	i = 350
+	for i < count {
+		hybridTree.Insert(entries[i].bbox, entries[i].item)
+		i += 1
+	}
+	t.Equal(hybridTree.Len(), count)
+
+	// Verify 40 random BBox queries against brute force on all 3 trees
+	var q: I64 = 0
+	for q < 40 {
+		let qx = NextRandF64(var seed) * 1000.0 - 500.0
+		let qy = NextRandF64(var seed) * 1000.0 - 500.0
+		let qw = NextRandF64(var seed) * 250.0
+		let qh = NextRandF64(var seed) * 250.0
+		let query = BBox.New(qx, qy, qx + qw, qy + qh)
+
+		var expected: List[I64] = []
+		i = 0
+		for i < count {
+			if entries[i].bbox.Intersects(query) {
+				expected.Push(entries[i].item)
+			}
+			i += 1
+		}
+		SortI64(var expected)
+
+		var gotBulk = bulkTree.QueryBBox(query)
+		var gotDyn = dynTree.QueryBBox(query)
+		var gotHybrid = hybridTree.QueryBBox(query)
+		SortI64(var gotBulk)
+		SortI64(var gotDyn)
+		SortI64(var gotHybrid)
+
+		t.Equal(gotBulk.Len(), expected.Len())
+		t.Equal(gotDyn.Len(), expected.Len())
+		t.Equal(gotHybrid.Len(), expected.Len())
+		var j: I64 = 0
+		for j < expected.Len() {
+			t.Equal(gotBulk[j], expected[j])
+			t.Equal(gotDyn[j], expected[j])
+			t.Equal(gotHybrid[j], expected[j])
+			j += 1
+		}
+		q += 1
+	}
+
+	// Verify 25 random NearestK queries (k=1, 7, 25) against brute-force sorted distances
+	let ks = [1, 7, 25]
+	q = 0
+	for q < 25 {
+		let target = Coord.New(NextRandF64(var seed) * 1100.0 - 550.0, NextRandF64(var seed) * 1100.0 - 550.0)
+		var allDistSq = List[F64].WithCapacity(count)
+		i = 0
+		for i < count {
+			allDistSq.Push(entries[i].bbox.MinDistSq(target))
+			i += 1
+		}
+		SortF64(var allDistSq)
+
+		var ki: I64 = 0
+		for ki < ks.Len() {
+			let k = ks[ki]
+			let resBulk = bulkTree.NearestK(target, k)
+			let resDyn = dynTree.NearestK(target, k)
+			t.Equal(resBulk.Len(), k)
+			t.Equal(resDyn.Len(), k)
+			var j: I64 = 0
+			for j < k {
+				t.Assert(math.Abs(resBulk[j].distSq - allDistSq[j]) < 1e-9)
+				t.Assert(math.Abs(resDyn[j].distSq - allDistSq[j]) < 1e-9)
+				if j > 0 {
+					t.Assert(resBulk[j].distSq >= resBulk[j - 1].distSq)
+				}
+				j += 1
+			}
+			ki += 1
+		}
+		q += 1
+	}
+
+	// Verify 20 random Euclidean WithinRadius queries against brute force
+	q = 0
+	for q < 20 {
+		let center = Coord.New(NextRandF64(var seed) * 1000.0 - 500.0, NextRandF64(var seed) * 1000.0 - 500.0)
+		let radius = NextRandF64(var seed) * 200.0 + 10.0
+		let rSq = radius * radius
+
+		var expectedIds: List[I64] = []
+		i = 0
+		for i < count {
+			if entries[i].bbox.MinDistSq(center) <= rSq {
+				expectedIds.Push(entries[i].item)
+			}
+			i += 1
+		}
+		SortI64(var expectedIds)
+
+		let res = bulkTree.WithinRadius(center, radius)
+		t.Equal(res.Len(), expectedIds.Len())
+		var gotIds = List[I64].WithCapacity(res.Len())
+		var j: I64 = 0
+		for j < res.Len() {
+			if j > 0 {
+				t.Assert(res[j].dist >= res[j - 1].dist)
+			}
+			gotIds.Push(res[j].item)
+			j += 1
+		}
+		SortI64(var gotIds)
+		j = 0
+		for j < expectedIds.Len() {
+			t.Equal(gotIds[j], expectedIds[j])
+			j += 1
+		}
+		q += 1
+	}
+}
+
+@Test
+fun TestRTreeGeodesicNearestKAndWithinRadiusVsBruteForce(t: ^testing.Test) {
+	var seed: U64 = 0xDEADBEEF87654321u64
+	let count: I64 = 240
+	let entries = List[RTreeEntry[I64]].WithCapacity(count)
+
+	// Include antimeridian points explicitly
+	entries.Push(RTreeEntry[I64].FromPoint(Coord.FromLonLat(179.8, 10.0), 0))
+	entries.Push(RTreeEntry[I64].FromPoint(Coord.FromLonLat(-179.8, 10.0), 1))
+	entries.Push(RTreeEntry[I64].FromPoint(Coord.FromLonLat(0.0, 89.5), 2))
+
+	var i: I64 = 3
+	for i < count {
+		let lon = NextRandF64(var seed) * 360.0 - 180.0
+		let lat = NextRandF64(var seed) * 170.0 - 85.0
+		entries.Push(RTreeEntry[I64].FromPoint(Coord.FromLonLat(lon, lat), i))
+		i += 1
+	}
+
+	let tree = RTree[I64].BulkLoadWithMaxEntries(entries.AsSlice(), 8)
+
+	// Test cross-antimeridian radius search: from (179.9, 10.0), radius 50 km must find BOTH 0 and 1!
+	let amHits = tree.WithinRadiusGeodesic(Coord.FromLonLat(179.9, 10.0), 50000.0)
+	t.Assert(amHits.Len() >= 2)
+	var found0 = false
+	var found1 = false
+	i = 0
+	for i < amHits.Len() {
+		if amHits[i].item == 0 {
+			found0 = true
+		}
+		if amHits[i].item == 1 {
+			found1 = true
+		}
+		i += 1
+	}
+	t.Assert(found0 && found1)
+
+	// Brute-force oracle across 20 global query origins (including near antimeridian and poles)
+	var q: I64 = 0
+	for q < 20 {
+		let lon = if q == 0 {
+			179.9
+		} else if q == 1 {
+			-179.9
+		} else {
+			NextRandF64(var seed) * 360.0 - 180.0
+		}
+		let lat = if q == 2 {
+			89.0
+		} else {
+			NextRandF64(var seed) * 170.0 - 85.0
+		}
+		let target = Coord.FromLonLat(lon, lat)
+
+		var allDists = List[F64].WithCapacity(count)
+		i = 0
+		for i < count {
+			allDists.Push(HaversineDistance(target, entries[i].bbox.Center()))
+			i += 1
+		}
+		SortF64(var allDists)
+
+		// Geodesic k-NN (k = 10)
+		let knn = tree.NearestKGeodesic(target, 10)
+		t.Equal(knn.Len(), 10)
+		var j: I64 = 0
+		for j < 10 {
+			t.Assert(math.Abs(knn[j].dist - allDists[j]) < 1e-4)
+			j += 1
+		}
+
+		// Geodesic WithinRadius (2,500 km)
+		let rad = 2500000.0
+		var expectedCount: I64 = 0
+		i = 0
+		for i < count {
+			if allDists[i] <= rad {
+				expectedCount += 1
+			}
+			i += 1
+		}
+		let radHits = tree.WithinRadiusGeodesic(target, rad)
+		t.Equal(radHits.Len(), expectedCount)
+		j = 0
+		for j < radHits.Len() {
+			t.Assert(math.Abs(radHits[j].dist - allDists[j]) < 1e-4)
+			j += 1
+		}
+		q += 1
+	}
+
+	// Empty tree & boundary cases
+	var emptyTree = RTree[I64].New()
+	t.Assert(emptyTree.IsEmpty())
+	t.Assert(emptyTree.Bounds() == .None)
+	t.Equal(emptyTree.QueryBBox(BBox.New(-10.0, -10.0, 10.0, 10.0)).Len(), 0)
+	t.Equal(emptyTree.NearestK(Coord.New(0.0, 0.0), 5).Len(), 0)
+	t.Equal(emptyTree.WithinRadius(Coord.New(0.0, 0.0), 10.0).Len(), 0)
+	t.Equal(emptyTree.WithinRadiusGeodesic(Coord.New(0.0, 0.0), 1000.0).Len(), 0)
+	t.Equal(tree.NearestK(Coord.New(0.0, 0.0), 0).Len(), 0)
+	t.Equal(tree.WithinRadius(Coord.New(0.0, 0.0), -1.0).Len(), 0)
+
+	emptyTree.Insert(BBox.New(0.0, 0.0, 1.0, 1.0), 42)
+	t.Equal(emptyTree.Len(), 1)
+	emptyTree.Clear()
+	t.Assert(emptyTree.IsEmpty())
+}
+
+@Test
+fun TestRTreeStringPayloadAndGeodesicLowerBoundAdmissibility(t: ^testing.Test) {
+	// Generic RTree[String] with world cities
+	let cities = [
+		RTreeEntry[String].FromPoint(Coord.FromLonLat(-0.1276, 51.5072), "London"),
+		RTreeEntry[String].FromPoint(Coord.FromLonLat(2.3522, 48.8566), "Paris"),
+		RTreeEntry[String].FromPoint(Coord.FromLonLat(13.4050, 52.5200), "Berlin"),
+		RTreeEntry[String].FromPoint(Coord.FromLonLat(-74.0060, 40.7128), "New York"),
+		RTreeEntry[String].FromPoint(Coord.FromLonLat(139.6917, 35.6895), "Tokyo"),
+		RTreeEntry[String].FromPoint(Coord.FromLonLat(151.2093, -33.8688), "Sydney"),
+	]
+	let cityTree = RTree[String].BulkLoad(cities.AsSlice())
+	let nearestToLondon = cityTree.NearestKGeodesic(Coord.FromLonLat(0.0, 51.5), 3)
+	t.Equal(nearestToLondon.Len(), 3)
+	t.Equal(nearestToLondon[0].item, "London")
+	t.Equal(nearestToLondon[1].item, "Paris")
+	t.Equal(nearestToLondon[2].item, "Berlin")
+
+	// Verify GeodesicMinDistToBBox is an admissible lower bound (<= Haversine to every sampled point in box)
+	let testBoxes = [
+		BBox.New(10.0, 20.0, 40.0, 50.0),
+		BBox.New(-175.0, -40.0, -140.0, 10.0),
+		BBox.New(160.0, 60.0, 179.0, 82.0),
+	]
+	let testTargets = [
+		Coord.FromLonLat(-10.0, 35.0), Coord.FromLonLat(179.5, 0.0), Coord.FromLonLat(0.0, 88.0),
+		Coord.FromLonLat(25.0, -60.0),
+	]
+	var bi: I64 = 0
+	for bi < testBoxes.Len() {
+		let b = testBoxes[bi]
+		var ti: I64 = 0
+		for ti < testTargets.Len() {
+			let target = testTargets[ti]
+			let lb = GeodesicMinDistToBBox(target, b)
+			var u: I64 = 0
+			for u <= 8 {
+				var v: I64 = 0
+				for v <= 8 {
+					let lon = b.minX + (b.maxX - b.minX) * u as F64 / 8.0
+					let lat = b.minY + (b.maxY - b.minY) * v as F64 / 8.0
+					let actual = HaversineDistance(target, Coord.FromLonLat(lon, lat))
+					t.Assert(lb <= actual + 1e-6)
+					v += 1
+				}
+				u += 1
+			}
+			ti += 1
+		}
+		bi += 1
+	}
+}

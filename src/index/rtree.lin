@@ -1,0 +1,888 @@
+//! Bulk-loaded Sort-Tile-Recursive (STR) R-Tree with dynamic insertion,
+//! bounding-box window queries, best-first priority-queue k-NN search,
+//! and Euclidean & geodesic radius queries.
+
+import core.math
+import core.sort
+import geo.geom { BBox; Coord }
+import geo.geodesy { DegToRad; HaversineDistance; RadToDeg }
+
+const DEFAULT_MAX_ENTRIES: I64 = 16
+const MIN_CAPACITY: I64 = 4
+const MAX_CAPACITY: I64 = 64
+
+/// An entry stored inside an `RTree[T]`, pairing a 2D `BBox` with a user payload.
+pub struct RTreeEntry[T] {
+	pub bbox: BBox
+	pub item: T
+}
+
+def[T] RTreeEntry[T] {
+	/// Creates an `RTreeEntry` with bounding box `bbox` and payload `item`.
+	pub fun New(bbox: BBox, item: T) -> RTreeEntry[T] {
+		RTreeEntry[T]{ bbox: bbox; item: item }
+	}
+
+	/// Creates a point `RTreeEntry` at coordinate `coord`.
+	pub fun FromPoint(coord: Coord, item: T) -> RTreeEntry[T] {
+		RTreeEntry[T]{ bbox: BBox.FromCoord(coord); item: item }
+	}
+}
+
+/// Result entry returned by `NearestK`, `NearestKGeodesic`, `WithinRadius`, and `WithinRadiusGeodesic`.
+pub struct NearestResult[T] {
+	pub item: T
+	pub bbox: BBox
+	/// Squared distance (`dist * dist` for Euclidean; `distM * distM` for geodesic).
+	pub distSq: F64
+	/// Distance (`Euclidean` units or `meters` for geodesic queries).
+	pub dist: F64
+}
+
+struct RTreeNode {
+	bbox: BBox
+	isLeaf: Bool
+	children: List[I64]
+}
+
+struct SortRef {
+	id: I64
+	keyX: F64
+	keyY: F64
+}
+
+struct HeapItem {
+	distKey: F64
+	isEntry: Bool
+	idx: I64
+}
+
+struct MinHeap {
+	items: List[HeapItem]
+}
+
+def MinHeap {
+	fun New(cap: I64) -> MinHeap {
+		MinHeap{ items: List[HeapItem].WithCapacity(cap) }
+	}
+
+	fun Len(self) -> I64 {
+		self.items.Len()
+	}
+
+	fun Push(var self, item: HeapItem) {
+		self.items.Push(item)
+		var i = self.items.Len() - 1
+		for i > 0 {
+			let parent = (i - 1) >> 1
+			if self.items[i].distKey < self.items[parent].distKey {
+				self.items.Swap(i, parent)
+				i = parent
+			} else {
+				break
+			}
+		}
+	}
+
+	fun Pop(var self) -> ?HeapItem {
+		let n = self.items.Len()
+		if n == 0 {
+			return .None
+		}
+		let top = self.items[0]
+		if n == 1 {
+			_ = self.items.Pop()
+			return .Some(top)
+		}
+		let last = self.items.Pop() ?? top
+		self.items.Set(0, last)
+		let len = self.items.Len()
+		var i: I64 = 0
+		for true {
+			let left = i * 2 + 1
+			if left >= len {
+				break
+			}
+			var smallest = left
+			let right = left + 1
+			if right < len && self.items[right].distKey < self.items[left].distKey {
+				smallest = right
+			}
+			if self.items[smallest].distKey < self.items[i].distKey {
+				self.items.Swap(i, smallest)
+				i = smallest
+			} else {
+				break
+			}
+		}
+		.Some(top)
+	}
+}
+
+fun ClampCapacity(maxEntries: I64) -> I64 {
+	if maxEntries < MIN_CAPACITY {
+		MIN_CAPACITY
+	} else if maxEntries > MAX_CAPACITY {
+		MAX_CAPACITY
+	} else {
+		maxEntries
+	}
+}
+
+fun CmpSortRefX(a: SortRef, b: SortRef) -> Ordering {
+	if a.keyX < b.keyX {
+		.Less
+	} else if a.keyX > b.keyX {
+		.Greater
+	} else if a.id < b.id {
+		.Less
+	} else if a.id > b.id {
+		.Greater
+	} else {
+		.Equal
+	}
+}
+
+fun CmpSortRefY(a: SortRef, b: SortRef) -> Ordering {
+	if a.keyY < b.keyY {
+		.Less
+	} else if a.keyY > b.keyY {
+		.Greater
+	} else if a.id < b.id {
+		.Less
+	} else if a.id > b.id {
+		.Greater
+	} else {
+		.Equal
+	}
+}
+
+fun NormalizeLonDeltaDeg(d: F64) -> F64 {
+	var x = d
+	for x > 180.0 {
+		x -= 360.0
+	}
+	for x < -180.0 {
+		x += 360.0
+	}
+	x
+}
+
+/// Computes the exact minimum spherical Haversine distance in meters from `(lon, lat)` `target`
+/// to a geographic bounding box `[minLon, maxLon] x [minLat, maxLat]`.
+///
+/// Serves as an admissible lower bound for best-first geodesic k-NN and radius queries.
+pub fun GeodesicMinDistToBBox(target: Coord, bbox: BBox) -> F64 {
+	if bbox.IsEmpty() {
+		return 1e30
+	}
+	if bbox.Contains(target) {
+		return 0.0
+	}
+	let clampedLat = math.Clamp(target.y, bbox.minY, bbox.maxY)
+	if target.x >= bbox.minX && target.x <= bbox.maxX {
+		return HaversineDistance(target, Coord.FromLonLat(target.x, clampedLat))
+	}
+
+	// Pick the closer bounding meridian considering antimeridian wrap.
+	let dMin = math.Abs(NormalizeLonDeltaDeg(target.x - bbox.minX))
+	let dMax = math.Abs(NormalizeLonDeltaDeg(target.x - bbox.maxX))
+	let closestLon = if dMin <= dMax { bbox.minX } else { bbox.maxX }
+	let dLonRad = DegToRad(NormalizeLonDeltaDeg(target.x - closestLon))
+	let latRad = DegToRad(math.Clamp(target.y, -90.0, 90.0))
+
+	// Candidate latitudes along the closest meridian: endpoints + exact spherical critical point.
+	var best = HaversineDistance(target, Coord.FromLonLat(closestLon, bbox.minY))
+	let dTop = HaversineDistance(target, Coord.FromLonLat(closestLon, bbox.maxY))
+	if dTop < best {
+		best = dTop
+	}
+	let cosDLon = math.Cos(dLonRad)
+	if cosDLon > 1e-12 {
+		let phiStarDeg = RadToDeg(math.Atan2(math.Sin(latRad), math.Cos(latRad) * cosDLon))
+		if phiStarDeg > bbox.minY && phiStarDeg < bbox.maxY {
+			let dMid = HaversineDistance(target, Coord.FromLonLat(closestLon, phiStarDeg))
+			if dMid < best {
+				best = dMid
+			}
+		}
+	}
+	best
+}
+
+fun SiftDownNearest[T](var list: List[NearestResult[T]], start: I64, end: I64) {
+	var root = start
+	for root * 2 + 1 <= end {
+		let left = root * 2 + 1
+		var swapIdx = root
+		if list[swapIdx].dist < list[left].dist {
+			swapIdx = left
+		}
+		let right = left + 1
+		if right <= end && list[swapIdx].dist < list[right].dist {
+			swapIdx = right
+		}
+		if swapIdx == root {
+			return
+		}
+		list.Swap(root, swapIdx)
+		root = swapIdx
+	}
+}
+
+fun SortNearestResults[T](var list: List[NearestResult[T]]) {
+	let n = list.Len()
+	if n <= 1 {
+		return
+	}
+	var start = (n - 2) >> 1
+	for start >= 0 {
+		SiftDownNearest[T](var list, start, n - 1)
+		start -= 1
+	}
+	var end = n - 1
+	for end > 0 {
+		list.Swap(0, end)
+		end -= 1
+		SiftDownNearest[T](var list, 0, end)
+	}
+}
+
+/// Arena-backed 2D R-Tree spatial index supporting STR bulk-loading, dynamic inserts,
+/// window queries, best-first k-NN search, and Euclidean & geodesic radius searches.
+pub struct RTree[T] {
+	nodes: List[RTreeNode]
+	entries: List[RTreeEntry[T]]
+	root: I64
+	maxEntries: I64
+	minEntries: I64
+}
+
+def[T] RTree[T] {
+	/// Creates an empty `RTree[T]` with default node capacity (`16`).
+	pub fun New() -> RTree[T] {
+		RTree[T].WithMaxEntries(DEFAULT_MAX_ENTRIES)
+	}
+
+	/// Creates an empty `RTree[T]` with node capacity `maxEntries` (clamped to `[4, 64]`).
+	pub fun WithMaxEntries(maxEntries: I64) -> RTree[T] {
+		let cap = ClampCapacity(maxEntries)
+		RTree[T]{
+			nodes: []
+			entries: []
+			root: -1
+			maxEntries: cap
+			minEntries: cap * 2 / 5
+		}
+	}
+
+	/// Bulk-loads `items` using the Sort-Tile-Recursive (STR) bottom-up packing algorithm
+	/// with default node capacity (`16`).
+	pub fun BulkLoad(items: Slice[RTreeEntry[T]]) -> RTree[T] {
+		RTree[T].BulkLoadWithMaxEntries(items, DEFAULT_MAX_ENTRIES)
+	}
+
+	/// Bulk-loads `items` using the Sort-Tile-Recursive (STR) bottom-up packing algorithm
+	/// with custom node capacity `maxEntries` (clamped to `[4, 64]`).
+	pub fun BulkLoadWithMaxEntries(items: Slice[RTreeEntry[T]], maxEntries: I64) -> RTree[T] {
+		var tree = RTree[T].WithMaxEntries(maxEntries)
+		let n = items.Len()
+		if n == 0 {
+			return tree
+		}
+		tree.entries = List[RTreeEntry[T]].WithCapacity(n)
+		var refs = List[SortRef].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			let entry = items[i]
+			tree.entries.Push(entry)
+			refs.Push(SortRef{
+				id: i
+				keyX: entry.bbox.minX + entry.bbox.maxX
+				keyY: entry.bbox.minY + entry.bbox.maxY
+			})
+			i += 1
+		}
+
+		// Pack leaf level using STR
+		var levelNodes = tree.PackStrLevel(var refs, true)
+		// Pack internal levels bottom-up until a single root remains
+		for levelNodes.Len() > 1 {
+			var nextRefs = List[SortRef].WithCapacity(levelNodes.Len())
+			var j: I64 = 0
+			for j < levelNodes.Len() {
+				let nid = levelNodes[j]
+				let b = tree.nodes[nid].bbox
+				nextRefs.Push(SortRef{ id: nid; keyX: b.minX + b.maxX; keyY: b.minY + b.maxY })
+				j += 1
+			}
+			levelNodes = tree.PackStrLevel(var nextRefs, false)
+		}
+		tree.root = levelNodes[0]
+		tree
+	}
+
+	fun PackStrLevel(var self, var refs: List[SortRef], isLeaf: Bool) -> List[I64] {
+		let count = refs.Len()
+		let cap = self.maxEntries
+		if count <= cap {
+			let nid = self.MakePackedNode(refs.AsSlice(), 0, count, isLeaf)
+			var single: List[I64] = []
+			single.Push(nid)
+			return single
+		}
+
+		let nodeCount = (count + cap - 1) / cap
+		var sliceCount = math.Ceil(math.Sqrt(nodeCount as F64)) as I64
+		if sliceCount < 1 {
+			sliceCount = 1
+		}
+		let sliceSize = sliceCount * cap
+
+		// Step 1: sort all items by X center
+		sort.SortBy[List[SortRef], SortRef](var refs, CmpSortRefX)
+
+		var outNodes = List[I64].WithCapacity(nodeCount)
+		var s: I64 = 0
+		for s < count {
+			let sliceEnd = if s + sliceSize < count {
+				s + sliceSize
+			} else {
+				count
+			}
+			// Step 2: sort vertical slab by Y center in-place
+			var slab = refs.SubMut(s, sliceEnd)
+			sort.SortBy[MutListView[SortRef], SortRef](var slab, CmpSortRefY)
+
+			// Step 3: group consecutive chunks of size `cap` into nodes
+			var pos = s
+			for pos < sliceEnd {
+				let chunkEnd = if pos + cap < sliceEnd {
+					pos + cap
+				} else {
+					sliceEnd
+				}
+				let nid = self.MakePackedNode(refs.AsSlice(), pos, chunkEnd, isLeaf)
+				outNodes.Push(nid)
+				pos = chunkEnd
+			}
+			s = sliceEnd
+		}
+		outNodes
+	}
+
+	fun MakePackedNode(var self, refs: Slice[SortRef], start: I64, end: I64, isLeaf: Bool) -> I64 {
+		var children = List[I64].WithCapacity(end - start)
+		var acc = BBox.Empty()
+		var i = start
+		for i < end {
+			let id = refs[i].id
+			children.Push(id)
+			let childBox = if isLeaf {
+				self.entries[id].bbox
+			} else {
+				self.nodes[id].bbox
+			}
+			acc = acc.Expand(childBox)
+			i += 1
+		}
+		let nid = self.nodes.Len()
+		self.nodes.Push(RTreeNode{ bbox: acc; isLeaf: isLeaf; children: children })
+		nid
+	}
+
+	/// Returns the number of indexed entries.
+	pub fun Len(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Returns `true` if the index contains no entries.
+	pub fun IsEmpty(self) -> Bool {
+		self.entries.Len() == 0
+	}
+
+	/// Returns the bounding box enclosing all indexed entries, or `.None` if empty.
+	pub fun Bounds(self) -> ?BBox {
+		if self.root < 0 {
+			return .None
+		}
+		.Some(self.nodes[self.root].bbox)
+	}
+
+	/// Removes all entries and nodes from the index.
+	pub fun Clear(var self) {
+		self.nodes.Clear()
+		self.entries.Clear()
+		self.root = -1
+	}
+
+	fun ChildBBox(self, isLeaf: Bool, childId: I64) -> BBox {
+		if isLeaf {
+			self.entries[childId].bbox
+		} else {
+			self.nodes[childId].bbox
+		}
+	}
+
+	fun RecomputeNodeBBox(self, isLeaf: Bool, children: Slice[I64]) -> BBox {
+		var acc = BBox.Empty()
+		var i: I64 = 0
+		for i < children.Len() {
+			acc = acc.Expand(self.ChildBBox(isLeaf, children[i]))
+			i += 1
+		}
+		acc
+	}
+
+	/// Dynamically inserts a single entry `(bbox, item)` into the R-Tree,
+	/// splitting overflowing nodes with Guttman's quadratic split algorithm.
+	pub fun Insert(var self, bbox: BBox, item: T) {
+		let entryId = self.entries.Len()
+		self.entries.Push(RTreeEntry[T]{ bbox: bbox; item: item })
+
+		if self.root < 0 {
+			var children: List[I64] = []
+			children.Push(entryId)
+			self.nodes.Push(RTreeNode{ bbox: bbox; isLeaf: true; children: children })
+			self.root = 0
+			return
+		}
+
+		// Descend to best leaf, recording ancestor path.
+		var path = List[I64].WithCapacity(16)
+		var cur = self.root
+		for true {
+			path.Push(cur)
+			if self.nodes[cur].isLeaf {
+				break
+			}
+			let ch = self.nodes[cur].children
+			var bestChild = ch[0]
+			var bestEnlarge = self.nodes[bestChild].bbox.EnlargementArea(bbox)
+			var bestArea = self.nodes[bestChild].bbox.Area()
+			var i: I64 = 1
+			for i < ch.Len() {
+				let cid = ch[i]
+				let cb = self.nodes[cid].bbox
+				let enl = cb.EnlargementArea(bbox)
+				let area = cb.Area()
+				if enl < bestEnlarge || (enl == bestEnlarge && area < bestArea) {
+					bestEnlarge = enl
+					bestArea = area
+					bestChild = cid
+				}
+				i += 1
+			}
+			cur = bestChild
+		}
+
+		// Insert entry into chosen leaf
+		let leafId = cur
+		var leaf = self.nodes[leafId]
+		leaf.children.Push(entryId)
+		leaf.bbox = leaf.bbox.Expand(bbox)
+		self.nodes.Set(leafId, leaf)
+
+		// Propagate splits and bbox expansions back up to root
+		var splitSibling: I64 = -1
+		var p = path.Len() - 1
+		for p >= 0 {
+			let nid = path[p]
+			if splitSibling >= 0 {
+				var parent = self.nodes[nid]
+				parent.children.Push(splitSibling)
+				parent.bbox = parent.bbox.Expand(self.nodes[splitSibling].bbox)
+				self.nodes.Set(nid, parent)
+				splitSibling = -1
+			}
+
+			if self.nodes[nid].children.Len() > self.maxEntries {
+				splitSibling = self.SplitNodeQuadratic(nid)
+			} else {
+				var node = self.nodes[nid]
+				node.bbox = self.RecomputeNodeBBox(node.isLeaf, node.children.AsSlice())
+				self.nodes.Set(nid, node)
+			}
+			p -= 1
+		}
+
+		if splitSibling >= 0 {
+			let oldRoot = self.root
+			var rootChildren: List[I64] = []
+			rootChildren.Push(oldRoot)
+			rootChildren.Push(splitSibling)
+			let rootBox = self.nodes[oldRoot].bbox.Expand(self.nodes[splitSibling].bbox)
+			let newRootId = self.nodes.Len()
+			self.nodes.Push(RTreeNode{ bbox: rootBox; isLeaf: false; children: rootChildren })
+			self.root = newRootId
+		}
+	}
+
+	fun SplitNodeQuadratic(var self, nodeId: I64) -> I64 {
+		let orig = self.nodes[nodeId]
+		let isLeaf = orig.isLeaf
+		let ch = orig.children
+		let count = ch.Len()
+
+		// Pick seeds with maximum dead space (union area - area(i) - area(j))
+		var seedA: I64 = 0
+		var seedB: I64 = 1
+		var worstWaste = -1e300
+		var i: I64 = 0
+		for i < count {
+			let bi = self.ChildBBox(isLeaf, ch[i])
+			let ai = bi.Area()
+			var j = i + 1
+			for j < count {
+				let bj = self.ChildBBox(isLeaf, ch[j])
+				let waste = bi.Expand(bj).Area() - ai - bj.Area()
+				if waste > worstWaste {
+					worstWaste = waste
+					seedA = i
+					seedB = j
+				}
+				j += 1
+			}
+			i += 1
+		}
+
+		var assigned = List[Bool].WithCapacity(count)
+		i = 0
+		for i < count {
+			assigned.Push(false)
+			i += 1
+		}
+		assigned.Set(seedA, true)
+		assigned.Set(seedB, true)
+
+		var groupA = List[I64].WithCapacity(self.maxEntries)
+		var groupB = List[I64].WithCapacity(self.maxEntries)
+		groupA.Push(ch[seedA])
+		groupB.Push(ch[seedB])
+		var boxA = self.ChildBBox(isLeaf, ch[seedA])
+		var boxB = self.ChildBBox(isLeaf, ch[seedB])
+		var remaining = count - 2
+
+		for remaining > 0 {
+			if groupA.Len() + remaining <= self.minEntries {
+				var k: I64 = 0
+				for k < count {
+					if !assigned[k] {
+						assigned.Set(k, true)
+						groupA.Push(ch[k])
+						boxA = boxA.Expand(self.ChildBBox(isLeaf, ch[k]))
+						remaining -= 1
+					}
+					k += 1
+				}
+				break
+			}
+			if groupB.Len() + remaining <= self.minEntries {
+				var k: I64 = 0
+				for k < count {
+					if !assigned[k] {
+						assigned.Set(k, true)
+						groupB.Push(ch[k])
+						boxB = boxB.Expand(self.ChildBBox(isLeaf, ch[k]))
+						remaining -= 1
+					}
+					k += 1
+				}
+				break
+			}
+
+			// Pick next entry with maximum preference |dA - dB|
+			var bestIdx: I64 = -1
+			var bestDiff = -1.0
+			var bestToA = true
+			var k: I64 = 0
+			for k < count {
+				if !assigned[k] {
+					let bk = self.ChildBBox(isLeaf, ch[k])
+					let dA = boxA.EnlargementArea(bk)
+					let dB = boxB.EnlargementArea(bk)
+					let diff = math.Abs(dA - dB)
+					if diff > bestDiff {
+						bestDiff = diff
+						bestIdx = k
+						if dA < dB {
+							bestToA = true
+						} else if dB < dA {
+							bestToA = false
+						} else if boxA.Area() < boxB.Area() {
+							bestToA = true
+						} else if boxB.Area() < boxA.Area() {
+							bestToA = false
+						} else {
+							bestToA = groupA.Len() <= groupB.Len()
+						}
+					}
+				}
+				k += 1
+			}
+
+			if bestIdx < 0 {
+				break
+			}
+			assigned.Set(bestIdx, true)
+			let bk = self.ChildBBox(isLeaf, ch[bestIdx])
+			if bestToA {
+				groupA.Push(ch[bestIdx])
+				boxA = boxA.Expand(bk)
+			} else {
+				groupB.Push(ch[bestIdx])
+				boxB = boxB.Expand(bk)
+			}
+			remaining -= 1
+		}
+
+		self.nodes.Set(nodeId, RTreeNode{ bbox: boxA; isLeaf: isLeaf; children: groupA })
+		let siblingId = self.nodes.Len()
+		self.nodes.Push(RTreeNode{ bbox: boxB; isLeaf: isLeaf; children: groupB })
+		siblingId
+	}
+
+	/// Queries all entries whose bounding boxes intersect `query`.
+	pub fun QueryBBoxEntries(self, query: BBox) -> List[RTreeEntry[T]] {
+		var results: List[RTreeEntry[T]] = []
+		if self.root < 0 || query.IsEmpty() {
+			return results
+		}
+		if !self.nodes[self.root].bbox.Intersects(query) {
+			return results
+		}
+		var stack = List[I64].WithCapacity(32)
+		stack.Push(self.root)
+		for stack.Len() > 0 {
+			let nid = stack.Pop() ?? -1
+			if nid < 0 {
+				continue
+			}
+			let node = self.nodes[nid]
+			if node.isLeaf {
+				var i: I64 = 0
+				for i < node.children.Len() {
+					let entry = self.entries[node.children[i]]
+					if entry.bbox.Intersects(query) {
+						results.Push(entry)
+					}
+					i += 1
+				}
+			} else {
+				var i: I64 = 0
+				for i < node.children.Len() {
+					let cid = node.children[i]
+					if self.nodes[cid].bbox.Intersects(query) {
+						stack.Push(cid)
+					}
+					i += 1
+				}
+			}
+		}
+		results
+	}
+
+	/// Queries all payloads whose bounding boxes intersect `query`.
+	pub fun QueryBBox(self, query: BBox) -> List[T] {
+		let matched = self.QueryBBoxEntries(query)
+		var out = List[T].WithCapacity(matched.Len())
+		var i: I64 = 0
+		for i < matched.Len() {
+			out.Push(matched[i].item)
+			i += 1
+		}
+		out
+	}
+
+	/// Finds up to `k` nearest entries to `target` in Euclidean space using Hjaltason-Samet
+	/// best-first priority-queue traversal, ordered by ascending distance.
+	pub fun NearestK(self, target: Coord, k: I64) -> List[NearestResult[T]] {
+		var results: List[NearestResult[T]] = []
+		if self.root < 0 || k <= 0 {
+			return results
+		}
+		var heap = MinHeap.New(64)
+		let rootDistSq = self.nodes[self.root].bbox.MinDistSq(target)
+		heap.Push(HeapItem{ distKey: rootDistSq; isEntry: false; idx: self.root })
+
+		for heap.Len() > 0 && results.Len() < k {
+			let top = match heap.Pop() {
+				.Some(v) => v
+				.None => break
+			}
+			if top.isEntry {
+				let entry = self.entries[top.idx]
+				results.Push(NearestResult[T]{
+					item: entry.item
+					bbox: entry.bbox
+					distSq: top.distKey
+					dist: math.Sqrt(top.distKey)
+				})
+			} else {
+				let node = self.nodes[top.idx]
+				if node.isLeaf {
+					var i: I64 = 0
+					for i < node.children.Len() {
+						let eid = node.children[i]
+						let dSq = self.entries[eid].bbox.MinDistSq(target)
+						heap.Push(HeapItem{ distKey: dSq; isEntry: true; idx: eid })
+						i += 1
+					}
+				} else {
+					var i: I64 = 0
+					for i < node.children.Len() {
+						let cid = node.children[i]
+						let dSq = self.nodes[cid].bbox.MinDistSq(target)
+						heap.Push(HeapItem{ distKey: dSq; isEntry: false; idx: cid })
+						i += 1
+					}
+				}
+			}
+		}
+		results
+	}
+
+	/// Finds up to `k` nearest entries to geographic `(lon, lat)` `target` using exact
+	/// spherical geodesic lower bounds in meters, ordered by ascending Haversine distance.
+	pub fun NearestKGeodesic(self, target: Coord, k: I64) -> List[NearestResult[T]] {
+		var results: List[NearestResult[T]] = []
+		if self.root < 0 || k <= 0 {
+			return results
+		}
+		var heap = MinHeap.New(64)
+		let rootDist = GeodesicMinDistToBBox(target, self.nodes[self.root].bbox)
+		heap.Push(HeapItem{ distKey: rootDist; isEntry: false; idx: self.root })
+
+		for heap.Len() > 0 && results.Len() < k {
+			let top = match heap.Pop() {
+				.Some(v) => v
+				.None => break
+			}
+			if top.isEntry {
+				let entry = self.entries[top.idx]
+				results.Push(NearestResult[T]{
+					item: entry.item
+					bbox: entry.bbox
+					distSq: top.distKey * top.distKey
+					dist: top.distKey
+				})
+			} else {
+				let node = self.nodes[top.idx]
+				if node.isLeaf {
+					var i: I64 = 0
+					for i < node.children.Len() {
+						let eid = node.children[i]
+						let d = GeodesicMinDistToBBox(target, self.entries[eid].bbox)
+						heap.Push(HeapItem{ distKey: d; isEntry: true; idx: eid })
+						i += 1
+					}
+				} else {
+					var i: I64 = 0
+					for i < node.children.Len() {
+						let cid = node.children[i]
+						let d = GeodesicMinDistToBBox(target, self.nodes[cid].bbox)
+						heap.Push(HeapItem{ distKey: d; isEntry: false; idx: cid })
+						i += 1
+					}
+				}
+			}
+		}
+		results
+	}
+
+	/// Finds all entries within Euclidean distance `<= radius` from `center`, sorted by ascending distance.
+	pub fun WithinRadius(self, center: Coord, radius: F64) -> List[NearestResult[T]] {
+		var results: List[NearestResult[T]] = []
+		if self.root < 0 || radius < 0.0 {
+			return results
+		}
+		let rSq = radius * radius
+		if self.nodes[self.root].bbox.MinDistSq(center) > rSq {
+			return results
+		}
+		var stack = List[I64].WithCapacity(32)
+		stack.Push(self.root)
+		for stack.Len() > 0 {
+			let nid = stack.Pop() ?? -1
+			if nid < 0 {
+				continue
+			}
+			let node = self.nodes[nid]
+			if node.isLeaf {
+				var i: I64 = 0
+				for i < node.children.Len() {
+					let entry = self.entries[node.children[i]]
+					let dSq = entry.bbox.MinDistSq(center)
+					if dSq <= rSq {
+						results.Push(NearestResult[T]{
+							item: entry.item
+							bbox: entry.bbox
+							distSq: dSq
+							dist: math.Sqrt(dSq)
+						})
+					}
+					i += 1
+				}
+			} else {
+				var i: I64 = 0
+				for i < node.children.Len() {
+					let cid = node.children[i]
+					if self.nodes[cid].bbox.MinDistSq(center) <= rSq {
+						stack.Push(cid)
+					}
+					i += 1
+				}
+			}
+		}
+		SortNearestResults[T](var results)
+		results
+	}
+
+	/// Finds all entries within geodesic distance `<= radiusMeters` from `(lon, lat)` `center`,
+	/// sorted by ascending Haversine distance in meters.
+	pub fun WithinRadiusGeodesic(self, center: Coord, radiusMeters: F64) -> List[NearestResult[T]] {
+		var results: List[NearestResult[T]] = []
+		if self.root < 0 || radiusMeters < 0.0 {
+			return results
+		}
+		if GeodesicMinDistToBBox(center, self.nodes[self.root].bbox) > radiusMeters {
+			return results
+		}
+		var stack = List[I64].WithCapacity(32)
+		stack.Push(self.root)
+		for stack.Len() > 0 {
+			let nid = stack.Pop() ?? -1
+			if nid < 0 {
+				continue
+			}
+			let node = self.nodes[nid]
+			if node.isLeaf {
+				var i: I64 = 0
+				for i < node.children.Len() {
+					let entry = self.entries[node.children[i]]
+					let d = GeodesicMinDistToBBox(center, entry.bbox)
+					if d <= radiusMeters {
+						results.Push(NearestResult[T]{
+							item: entry.item
+							bbox: entry.bbox
+							distSq: d * d
+							dist: d
+						})
+					}
+					i += 1
+				}
+			} else {
+				var i: I64 = 0
+				for i < node.children.Len() {
+					let cid = node.children[i]
+					if GeodesicMinDistToBBox(center, self.nodes[cid].bbox) <= radiusMeters {
+						stack.Push(cid)
+					}
+					i += 1
+				}
+			}
+		}
+		SortNearestResults[T](var results)
+		results
+	}
+}

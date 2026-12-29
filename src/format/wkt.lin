@@ -1,0 +1,489 @@
+//! OGC Well-Known Text (WKT) parser and serializer with strict bounds and nesting depth checks.
+
+import core.math
+import geo.geom {
+	Coord
+	GeoError
+	GeoErrorKind
+	Geometry
+	LineString
+	MultiLineString
+	MultiPoint
+	MultiPolygon
+	Point
+	Polygon
+}
+
+const MAX_WKT_DEPTH: I64 = 64
+
+struct WktParser {
+	src: String
+	pos: I64
+	depth: I64
+}
+
+def WktParser {
+	fun Err(self, kind: GeoErrorKind, msg: String) -> GeoError {
+		GeoError.At(kind, self.pos, msg)
+	}
+
+	fun SkipWs(var self) {
+		let n = self.src.Len()
+		for self.pos < n {
+			let b = self.src.ByteAt(self.pos)
+			if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
+				self.pos += 1
+			} else {
+				break
+			}
+		}
+	}
+
+	fun Peek(self) -> ?U8 {
+		self.src.GetByte(self.pos)
+	}
+
+	fun ConsumeByte(var self, expected: U8) -> Bool {
+		self.SkipWs()
+		match self.Peek() {
+			.Some(b) => {
+				if b == expected {
+					self.pos += 1
+					true
+				} else {
+					false
+				}
+			}
+			.None => false
+		}
+	}
+
+	fun ExpectByte(var self, expected: U8, msg: String) -> Unit ! GeoError {
+		if !self.ConsumeByte(expected) {
+			return .Err(self.Err(.InvalidWkt, msg))
+		}
+		.Ok(.())
+	}
+
+	fun ReadWordUpper(var self) -> String {
+		self.SkipWs()
+		let n = self.src.Len()
+		let start = self.pos
+		for self.pos < n {
+			let b = self.src.ByteAt(self.pos)
+			if (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') {
+				self.pos += 1
+			} else {
+				break
+			}
+		}
+		if self.pos == start {
+			return ""
+		}
+		let sb = StringBuilder.WithCapacity(self.pos - start)
+		var i = start
+		for i < self.pos {
+			let b = self.src.ByteAt(i)
+			if b >= b'a' && b <= b'z' {
+				sb.AppendByte(b - 32u8)
+			} else {
+				sb.AppendByte(b)
+			}
+			i += 1
+		}
+		sb.Build()
+	}
+
+	fun TryConsumeEmpty(var self) -> Bool {
+		self.SkipWs()
+		let saved = self.pos
+		let word = self.ReadWordUpper()
+		if word == "EMPTY" {
+			return true
+		}
+		self.pos = saved
+		false
+	}
+
+	fun ParseNumber(var self) -> F64 ! GeoError {
+		self.SkipWs()
+		let n = self.src.Len()
+		let start = self.pos
+		if self.pos < n && (self.src.ByteAt(self.pos) == b'+' || self.src.ByteAt(self.pos) == b'-') {
+			self.pos += 1
+		}
+		var digits: I64 = 0
+		for self.pos < n {
+			let b = self.src.ByteAt(self.pos)
+			if b >= b'0' && b <= b'9' {
+				digits += 1
+				self.pos += 1
+			} else {
+				break
+			}
+		}
+		if self.pos < n && self.src.ByteAt(self.pos) == b'.' {
+			self.pos += 1
+			for self.pos < n {
+				let b = self.src.ByteAt(self.pos)
+				if b >= b'0' && b <= b'9' {
+					digits += 1
+					self.pos += 1
+				} else {
+					break
+				}
+			}
+		}
+		if digits == 0 {
+			self.pos = start
+			return .Err(self.Err(.InvalidWkt, "expected numeric coordinate"))
+		}
+		if self.pos < n && (self.src.ByteAt(self.pos) == b'e' || self.src.ByteAt(self.pos) == b'E') {
+			self.pos += 1
+			if self.pos < n && (self.src.ByteAt(self.pos) == b'+' || self.src.ByteAt(self.pos) == b'-') {
+				self.pos += 1
+			}
+			var expDigits: I64 = 0
+			for self.pos < n {
+				let b = self.src.ByteAt(self.pos)
+				if b >= b'0' && b <= b'9' {
+					expDigits += 1
+					self.pos += 1
+				} else {
+					break
+				}
+			}
+			if expDigits == 0 {
+				return .Err(self.Err(.InvalidWkt, "malformed exponent in WKT coordinate"))
+			}
+		}
+		let tok = self.src.Slice(start, self.pos)
+		match math.ParseF64(tok.Bytes()) {
+			.Some(v) => {
+				if !math.IsFinite(v) {
+					return .Err(GeoError.At(.InvalidCoordinate, start, "non-finite WKT coordinate"))
+				}
+				.Ok(v)
+			}
+			.None => .Err(GeoError.At(.InvalidWkt, start, "invalid numeric coordinate"))
+		}
+	}
+
+	fun ParseCoord(var self) -> Coord ! GeoError {
+		let x = try self.ParseNumber()
+		let y = try self.ParseNumber()
+		.Ok(Coord.New(x, y))
+	}
+
+	fun ParseCoordSeq(var self) -> List[Coord] ! GeoError {
+		try self.ExpectByte(b'(', "expected '(' to start coordinate sequence")
+		var coords: List[Coord] = []
+		coords.Push(try self.ParseCoord())
+		for self.ConsumeByte(b',') {
+			coords.Push(try self.ParseCoord())
+		}
+		try self.ExpectByte(b')', "expected ')' to end coordinate sequence")
+		.Ok(coords)
+	}
+
+	fun ParsePolygonBody(var self) -> Polygon ! GeoError {
+		if self.TryConsumeEmpty() {
+			return .Ok(Polygon.Empty())
+		}
+		try self.ExpectByte(b'(', "expected '(' to start polygon rings")
+		let exterior = try self.ParseCoordSeq()
+		if exterior.Len() < 4 || exterior[0] != exterior[exterior.Len() - 1] {
+			return .Err(self.Err(.InvalidGeometry, "polygon exterior ring must be closed with at least 4 coordinates"))
+		}
+		var holes: List[List[Coord]] = []
+		for self.ConsumeByte(b',') {
+			let hole = try self.ParseCoordSeq()
+			if hole.Len() < 4 || hole[0] != hole[hole.Len() - 1] {
+				return .Err(self.Err(.InvalidGeometry, "polygon interior ring must be closed with at least 4 coordinates"))
+			}
+			holes.Push(hole)
+		}
+		try self.ExpectByte(b')', "expected ')' to end polygon")
+		.Ok(Polygon.WithHoles(exterior, holes))
+	}
+
+	fun ParsePoint(var self) -> Geometry ! GeoError {
+		if self.TryConsumeEmpty() {
+			return .Err(self.Err(.InvalidGeometry, "POINT EMPTY is not supported as a 2D Point"))
+		}
+		try self.ExpectByte(b'(', "expected '(' after POINT")
+		let c = try self.ParseCoord()
+		try self.ExpectByte(b')', "expected ')' after POINT coordinate")
+		.Ok(.Point(Point.FromCoord(c)))
+	}
+
+	fun ParseLineString(var self) -> Geometry ! GeoError {
+		if self.TryConsumeEmpty() {
+			return .Ok(.LineString(LineString.Empty()))
+		}
+		let coords = try self.ParseCoordSeq()
+		.Ok(.LineString(LineString.New(coords)))
+	}
+
+	fun ParsePolygon(var self) -> Geometry ! GeoError {
+		let poly = try self.ParsePolygonBody()
+		.Ok(.Polygon(poly))
+	}
+
+	fun ParseMultiPoint(var self) -> Geometry ! GeoError {
+		if self.TryConsumeEmpty() {
+			return .Ok(.MultiPoint(MultiPoint.Empty()))
+		}
+		try self.ExpectByte(b'(', "expected '(' after MULTIPOINT")
+		var pts: List[Point] = []
+		for true {
+			self.SkipWs()
+			if self.ConsumeByte(b'(') {
+				let c = try self.ParseCoord()
+				try self.ExpectByte(b')', "expected ')' after MULTIPOINT element")
+				pts.Push(Point.FromCoord(c))
+			} else {
+				let c = try self.ParseCoord()
+				pts.Push(Point.FromCoord(c))
+			}
+			if !self.ConsumeByte(b',') {
+				break
+			}
+		}
+		try self.ExpectByte(b')', "expected ')' to end MULTIPOINT")
+		.Ok(.MultiPoint(MultiPoint.New(pts)))
+	}
+
+	fun ParseMultiLineString(var self) -> Geometry ! GeoError {
+		if self.TryConsumeEmpty() {
+			return .Ok(.MultiLineString(MultiLineString.Empty()))
+		}
+		try self.ExpectByte(b'(', "expected '(' after MULTILINESTRING")
+		var lines: List[LineString] = []
+		for true {
+			if self.TryConsumeEmpty() {
+				lines.Push(LineString.Empty())
+			} else {
+				lines.Push(LineString.New(try self.ParseCoordSeq()))
+			}
+			if !self.ConsumeByte(b',') {
+				break
+			}
+		}
+		try self.ExpectByte(b')', "expected ')' to end MULTILINESTRING")
+		.Ok(.MultiLineString(MultiLineString.New(lines)))
+	}
+
+	fun ParseMultiPolygon(var self) -> Geometry ! GeoError {
+		if self.TryConsumeEmpty() {
+			return .Ok(.MultiPolygon(MultiPolygon.Empty()))
+		}
+		try self.ExpectByte(b'(', "expected '(' after MULTIPOLYGON")
+		var polys: List[Polygon] = []
+		for true {
+			polys.Push(try self.ParsePolygonBody())
+			if !self.ConsumeByte(b',') {
+				break
+			}
+		}
+		try self.ExpectByte(b')', "expected ')' to end MULTIPOLYGON")
+		.Ok(.MultiPolygon(MultiPolygon.New(polys)))
+	}
+
+	fun ParseGeometryCollection(var self) -> Geometry ! GeoError {
+		if self.TryConsumeEmpty() {
+			return .Ok(.GeometryCollection([]))
+		}
+		try self.ExpectByte(b'(', "expected '(' after GEOMETRYCOLLECTION")
+		var items: List[Geometry] = []
+		for true {
+			items.Push(try self.ParseGeometry())
+			if !self.ConsumeByte(b',') {
+				break
+			}
+		}
+		try self.ExpectByte(b')', "expected ')' to end GEOMETRYCOLLECTION")
+		.Ok(.GeometryCollection(items))
+	}
+
+	fun ParseGeometry(var self) -> Geometry ! GeoError {
+		if self.depth >= MAX_WKT_DEPTH {
+			return .Err(self.Err(.DepthExceeded, "WKT nesting depth limit exceeded"))
+		}
+		self.depth += 1
+		let start = self.pos
+		let kw = self.ReadWordUpper()
+		let res: Geometry ! GeoError = if kw == "POINT" {
+			self.ParsePoint()
+		} else if kw == "LINESTRING" {
+			self.ParseLineString()
+		} else if kw == "POLYGON" {
+			self.ParsePolygon()
+		} else if kw == "MULTIPOINT" {
+			self.ParseMultiPoint()
+		} else if kw == "MULTILINESTRING" {
+			self.ParseMultiLineString()
+		} else if kw == "MULTIPOLYGON" {
+			self.ParseMultiPolygon()
+		} else if kw == "GEOMETRYCOLLECTION" {
+			self.ParseGeometryCollection()
+		} else {
+			.Err(GeoError.At(.InvalidWkt, start, "unknown or missing WKT geometry type"))
+		}
+		self.depth -= 1
+		res
+	}
+}
+
+/// Parses an OGC 2D Well-Known Text (WKT) string into a `Geometry`.
+pub fun ParseWkt(src: String) -> Geometry ! GeoError {
+	var p = WktParser{ src: src; pos: 0; depth: 0 }
+	p.SkipWs()
+	if p.pos >= p.src.Len() {
+		return .Err(p.Err(.InvalidWkt, "empty WKT input"))
+	}
+	let geom = try p.ParseGeometry()
+	p.SkipWs()
+	if p.pos < p.src.Len() {
+		return .Err(p.Err(.TrailingData, "unexpected trailing characters after WKT geometry"))
+	}
+	.Ok(geom)
+}
+
+fun AppendCoordWkt(var sb: StringBuilder, c: Coord) {
+	sb.AppendF64(c.x)
+	sb.AppendByte(b' ')
+	sb.AppendF64(c.y)
+}
+
+fun AppendCoordSeqWkt(var sb: StringBuilder, coords: Slice[Coord]) {
+	sb.AppendByte(b'(')
+	var i: I64 = 0
+	for i < coords.Len() {
+		if i > 0 {
+			sb.Append(", ")
+		}
+		AppendCoordWkt(var sb, coords[i])
+		i += 1
+	}
+	sb.AppendByte(b')')
+}
+
+fun AppendPolygonBodyWkt(var sb: StringBuilder, poly: Polygon) {
+	if poly.IsEmpty() {
+		sb.Append("EMPTY")
+		return
+	}
+	sb.AppendByte(b'(')
+	AppendCoordSeqWkt(var sb, poly.exterior.AsSlice())
+	var i: I64 = 0
+	for i < poly.holes.Len() {
+		sb.Append(", ")
+		AppendCoordSeqWkt(var sb, poly.holes[i].AsSlice())
+		i += 1
+	}
+	sb.AppendByte(b')')
+}
+
+fun WriteWktInto(var sb: StringBuilder, geom: Geometry) {
+	match geom {
+		.Point(p) => {
+			sb.Append("POINT (")
+			AppendCoordWkt(var sb, p.coord)
+			sb.AppendByte(b')')
+		}
+		.LineString(ls) => {
+			if ls.IsEmpty() {
+				sb.Append("LINESTRING EMPTY")
+			} else {
+				sb.Append("LINESTRING ")
+				AppendCoordSeqWkt(var sb, ls.coords.AsSlice())
+			}
+		}
+		.Polygon(p) => {
+			if p.IsEmpty() {
+				sb.Append("POLYGON EMPTY")
+			} else {
+				sb.Append("POLYGON ")
+				AppendPolygonBodyWkt(var sb, p)
+			}
+		}
+		.MultiPoint(mp) => {
+			if mp.IsEmpty() {
+				sb.Append("MULTIPOINT EMPTY")
+			} else {
+				sb.Append("MULTIPOINT (")
+				var i: I64 = 0
+				for i < mp.points.Len() {
+					if i > 0 {
+						sb.Append(", ")
+					}
+					sb.AppendByte(b'(')
+					AppendCoordWkt(var sb, mp.points[i].coord)
+					sb.AppendByte(b')')
+					i += 1
+				}
+				sb.AppendByte(b')')
+			}
+		}
+		.MultiLineString(mls) => {
+			if mls.IsEmpty() {
+				sb.Append("MULTILINESTRING EMPTY")
+			} else {
+				sb.Append("MULTILINESTRING (")
+				var i: I64 = 0
+				for i < mls.lines.Len() {
+					if i > 0 {
+						sb.Append(", ")
+					}
+					if mls.lines[i].IsEmpty() {
+						sb.Append("EMPTY")
+					} else {
+						AppendCoordSeqWkt(var sb, mls.lines[i].coords.AsSlice())
+					}
+					i += 1
+				}
+				sb.AppendByte(b')')
+			}
+		}
+		.MultiPolygon(mp) => {
+			if mp.IsEmpty() {
+				sb.Append("MULTIPOLYGON EMPTY")
+			} else {
+				sb.Append("MULTIPOLYGON (")
+				var i: I64 = 0
+				for i < mp.polygons.Len() {
+					if i > 0 {
+						sb.Append(", ")
+					}
+					AppendPolygonBodyWkt(var sb, mp.polygons[i])
+					i += 1
+				}
+				sb.AppendByte(b')')
+			}
+		}
+		.GeometryCollection(items) => {
+			if items.Len() == 0 {
+				sb.Append("GEOMETRYCOLLECTION EMPTY")
+			} else {
+				sb.Append("GEOMETRYCOLLECTION (")
+				var i: I64 = 0
+				for i < items.Len() {
+					if i > 0 {
+						sb.Append(", ")
+					}
+					WriteWktInto(var sb, items[i])
+					i += 1
+				}
+				sb.AppendByte(b')')
+			}
+		}
+	}
+}
+
+/// Serializes a `Geometry` into canonical OGC Well-Known Text (WKT).
+pub fun ToWkt(geom: Geometry) -> String {
+	var sb = StringBuilder.WithCapacity(64)
+	WriteWktInto(var sb, geom)
+	sb.Build()
+}

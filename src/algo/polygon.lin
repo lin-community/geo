@@ -1,0 +1,393 @@
+//! Planar polygon area, centroid, and point-in-polygon tests (ray-casting and winding-number,
+//! both respecting holes and exact boundaries).
+
+import core.math
+import geo.geom { Coord; Geometry; Polygon }
+
+/// Topological location of a point relative to a closed ring or polygon.
+pub enum PointLocation {
+	Outside
+	Boundary
+	Inside
+}
+
+def PointLocation: Eq {
+	pub fun Eq(self, other: PointLocation) -> Bool {
+		let a = match self {
+			.Outside => 0
+			.Boundary => 1
+			.Inside => 2
+		}
+		let b = match other {
+			.Outside => 0
+			.Boundary => 1
+			.Inside => 2
+		}
+		a == b
+	}
+}
+
+/// Computes the signed planar area of a linear ring using the shoelace formula.
+/// Positive for counter-clockwise orientation, negative for clockwise orientation.
+/// Works for both explicitly closed (`ring[0] == ring[n-1]`) and open rings.
+pub fun RingSignedArea(ring: Slice[Coord]) -> F64 {
+	let n = ring.Len()
+	if n < 3 {
+		return 0.0
+	}
+	// Translate relative to ring[0] for improved floating-point precision on large coordinates.
+	let ox = ring[0].x
+	let oy = ring[0].y
+	var sum = 0.0
+	var i: I64 = 0
+	for i < n {
+		let a = ring[i]
+		let b = ring[(i + 1) % n]
+		sum += (a.x - ox) * (b.y - oy) - (b.x - ox) * (a.y - oy)
+		i += 1
+	}
+	sum * 0.5
+}
+
+/// Computes the non-negative planar area of a linear ring.
+pub fun RingArea(ring: Slice[Coord]) -> F64 {
+	math.Abs(RingSignedArea(ring))
+}
+
+/// Computes the planar area of a `Polygon` (exterior area minus interior hole areas).
+pub fun PolygonArea(poly: Polygon) -> F64 {
+	if poly.IsEmpty() {
+		return 0.0
+	}
+	var area = RingArea(poly.exterior.AsSlice())
+	var i: I64 = 0
+	for i < poly.holes.Len() {
+		area -= RingArea(poly.holes[i].AsSlice())
+		i += 1
+	}
+	if area < 0.0 { 0.0 } else { area }
+}
+
+/// Computes the planar centroid of a linear ring, or `.None` if empty or degenerate.
+pub fun RingCentroid(ring: Slice[Coord]) -> ?Coord {
+	let n = ring.Len()
+	if n == 0 {
+		return .None
+	}
+	let ox = ring[0].x
+	let oy = ring[0].y
+	var twiceArea = 0.0
+	var cx = 0.0
+	var cy = 0.0
+	var i: I64 = 0
+	for i < n {
+		let a = ring[i]
+		let b = ring[(i + 1) % n]
+		let ax = a.x - ox
+		let ay = a.y - oy
+		let bx = b.x - ox
+		let by = b.y - oy
+		let cross = ax * by - bx * ay
+		twiceArea += cross
+		cx += (ax + bx) * cross
+		cy += (ay + by) * cross
+		i += 1
+	}
+	if math.Abs(twiceArea) < 1e-18 {
+		// Degenerate zero-area ring: fall back to average of distinct vertices.
+		var sx = 0.0
+		var sy = 0.0
+		let count = if n > 1 && ring[0] == ring[n - 1] {
+			n - 1
+		} else {
+			n
+		}
+		var j: I64 = 0
+		for j < count {
+			sx += ring[j].x
+			sy += ring[j].y
+			j += 1
+		}
+		return .Some(Coord.New(sx / count as F64, sy / count as F64))
+	}
+	let factor = 1.0 / (3.0 * twiceArea)
+	.Some(Coord.New(ox + cx * factor, oy + cy * factor))
+}
+
+/// Computes the area-weighted planar centroid of a `Polygon` (accounting for interior holes).
+pub fun PolygonCentroid(poly: Polygon) -> ?Coord {
+	if poly.IsEmpty() {
+		return .None
+	}
+	let extArea = RingArea(poly.exterior.AsSlice())
+	let extCentroid = match RingCentroid(poly.exterior.AsSlice()) {
+		.Some(c) => c
+		.None => return .None
+	}
+	if poly.holes.Len() == 0 || extArea == 0.0 {
+		return .Some(extCentroid)
+	}
+	var totalArea = extArea
+	var sumX = extCentroid.x * extArea
+	var sumY = extCentroid.y * extArea
+	var i: I64 = 0
+	for i < poly.holes.Len() {
+		let hArea = RingArea(poly.holes[i].AsSlice())
+		match RingCentroid(poly.holes[i].AsSlice()) {
+			.Some(hc) => {
+				totalArea -= hArea
+				sumX -= hc.x * hArea
+				sumY -= hc.y * hArea
+			}
+			.None => {}
+		}
+		i += 1
+	}
+	if math.Abs(totalArea) < 1e-18 {
+		return .Some(extCentroid)
+	}
+	.Some(Coord.New(sumX / totalArea, sumY / totalArea))
+}
+
+/// Computes a planar centroid for any non-empty `Geometry`.
+pub fun GeometryCentroid(geom: Geometry) -> ?Coord {
+	match geom {
+		.Point(p) => .Some(p.coord)
+		.LineString(ls) => {
+			let n = ls.coords.Len()
+			if n == 0 {
+				return .None
+			}
+			if n == 1 {
+				return .Some(ls.coords[0])
+			}
+			var totalLen = 0.0
+			var sx = 0.0
+			var sy = 0.0
+			var i: I64 = 1
+			for i < n {
+				let a = ls.coords[i - 1]
+				let b = ls.coords[i]
+				let segLen = a.Dist(b)
+				totalLen += segLen
+				sx += (a.x + b.x) * 0.5 * segLen
+				sy += (a.y + b.y) * 0.5 * segLen
+				i += 1
+			}
+			if totalLen == 0.0 {
+				return .Some(ls.coords[0])
+			}
+			.Some(Coord.New(sx / totalLen, sy / totalLen))
+		}
+		.Polygon(p) => PolygonCentroid(p)
+		.MultiPoint(mp) => {
+			let n = mp.points.Len()
+			if n == 0 {
+				return .None
+			}
+			var sx = 0.0
+			var sy = 0.0
+			var i: I64 = 0
+			for i < n {
+				sx += mp.points[i].coord.x
+				sy += mp.points[i].coord.y
+				i += 1
+			}
+			.Some(Coord.New(sx / n as F64, sy / n as F64))
+		}
+		.MultiLineString(mls) => {
+			var totalLen = 0.0
+			var sx = 0.0
+			var sy = 0.0
+			var i: I64 = 0
+			for i < mls.lines.Len() {
+				let len = mls.lines[i].Length()
+				match GeometryCentroid(.LineString(mls.lines[i])) {
+					.Some(c) => {
+						if len > 0.0 {
+							totalLen += len
+							sx += c.x * len
+							sy += c.y * len
+						}
+					}
+					.None => {}
+				}
+				i += 1
+			}
+			if totalLen == 0.0 {
+				return .None
+			}
+			.Some(Coord.New(sx / totalLen, sy / totalLen))
+		}
+		.MultiPolygon(mp) => {
+			var totalArea = 0.0
+			var sx = 0.0
+			var sy = 0.0
+			var i: I64 = 0
+			for i < mp.polygons.Len() {
+				let area = PolygonArea(mp.polygons[i])
+				match PolygonCentroid(mp.polygons[i]) {
+					.Some(c) => {
+						if area > 0.0 {
+							totalArea += area
+							sx += c.x * area
+							sy += c.y * area
+						}
+					}
+					.None => {}
+				}
+				i += 1
+			}
+			if totalArea == 0.0 {
+				return .None
+			}
+			.Some(Coord.New(sx / totalArea, sy / totalArea))
+		}
+		.GeometryCollection(items) => {
+			var count: I64 = 0
+			var sx = 0.0
+			var sy = 0.0
+			var i: I64 = 0
+			for i < items.Len() {
+				match GeometryCentroid(items[i]) {
+					.Some(c) => {
+						sx += c.x
+						sy += c.y
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+			if count == 0 {
+				return .None
+			}
+			.Some(Coord.New(sx / count as F64, sy / count as F64))
+		}
+	}
+}
+
+/// Tests point location relative to a linear ring using Dan Sunday's winding-number algorithm
+/// backed by exact `Orient2D` predicates. Detects exact boundary hits.
+pub fun PointInRingWinding(p: Coord, ring: Slice[Coord]) -> PointLocation {
+	let n = ring.Len()
+	if n < 3 {
+		return .Outside
+	}
+	var wn: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let a = ring[i]
+		let b = ring[(i + 1) % n]
+		if a == b {
+			i += 1
+			continue
+		}
+		if PointOnSegment(p, a, b) {
+			return .Boundary
+		}
+		if a.y <= p.y {
+			if b.y > p.y && Orient2D(a, b, p) > 0.0 {
+				wn += 1
+			}
+		} else {
+			if b.y <= p.y && Orient2D(a, b, p) < 0.0 {
+				wn -= 1
+			}
+		}
+		i += 1
+	}
+	if wn != 0 { .Inside } else { .Outside }
+}
+
+/// Tests point location relative to a linear ring using the even-odd ray-casting algorithm.
+/// Detects exact boundary hits via `PointOnSegment`.
+pub fun PointInRingRayCast(p: Coord, ring: Slice[Coord]) -> PointLocation {
+	let n = ring.Len()
+	if n < 3 {
+		return .Outside
+	}
+	var inside = false
+	var i: I64 = 0
+	for i < n {
+		let a = ring[i]
+		let b = ring[(i + 1) % n]
+		if a == b {
+			i += 1
+			continue
+		}
+		if PointOnSegment(p, a, b) {
+			return .Boundary
+		}
+		let straddles = a.y > p.y != b.y > p.y
+		if straddles {
+			// Exact crossing check without division by (b.y - a.y):
+			// When b.y > a.y, p is strictly left of edge (a->b) iff Orient2D(a, b, p) > 0.
+			// When a.y > b.y, p is strictly left of edge (b->a) iff Orient2D(b, a, p) > 0.
+			let isLeft = if b.y > a.y {
+				Orient2D(a, b, p) > 0.0
+			} else {
+				Orient2D(b, a, p) > 0.0
+			}
+			if isLeft {
+				inside = !inside
+			}
+		}
+		i += 1
+	}
+	if inside { .Inside } else { .Outside }
+}
+
+/// Tests point location relative to a `Polygon` (respecting exterior boundary and interior holes)
+/// using the winding-number algorithm.
+pub fun PointInPolygon(p: Coord, poly: Polygon) -> PointLocation {
+	if poly.IsEmpty() {
+		return .Outside
+	}
+	let ext = PointInRingWinding(p, poly.exterior.AsSlice())
+	if ext != .Inside {
+		return ext
+	}
+	var i: I64 = 0
+	for i < poly.holes.Len() {
+		match PointInRingWinding(p, poly.holes[i].AsSlice()) {
+			.Inside => return .Outside
+			.Boundary => return .Boundary
+			.Outside => {}
+		}
+		i += 1
+	}
+	.Inside
+}
+
+/// Tests point location relative to a `Polygon` (respecting exterior boundary and interior holes)
+/// using the ray-casting algorithm.
+pub fun PointInPolygonRayCast(p: Coord, poly: Polygon) -> PointLocation {
+	if poly.IsEmpty() {
+		return .Outside
+	}
+	let ext = PointInRingRayCast(p, poly.exterior.AsSlice())
+	if ext != .Inside {
+		return ext
+	}
+	var i: I64 = 0
+	for i < poly.holes.Len() {
+		match PointInRingRayCast(p, poly.holes[i].AsSlice()) {
+			.Inside => return .Outside
+			.Boundary => return .Boundary
+			.Outside => {}
+		}
+		i += 1
+	}
+	.Inside
+}
+
+/// Returns `true` if `p` is strictly inside `poly` (OGC `Contains` semantics: excludes boundary).
+pub fun PolygonContains(poly: Polygon, p: Coord) -> Bool {
+	PointInPolygon(p, poly) == .Inside
+}
+
+/// Returns `true` if `p` is inside or on the boundary of `poly` (OGC `Covers` semantics).
+pub fun PolygonCovers(poly: Polygon, p: Coord) -> Bool {
+	PointInPolygon(p, poly) != .Outside
+}

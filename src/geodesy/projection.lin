@@ -1,0 +1,251 @@
+//! Web Mercator (`EPSG:4326 <-> EPSG:3857`) projection and Geohash encoding, decoding, and neighbor queries.
+
+import core.math
+import geo.geom { BBox; Coord; GeoError; GeoErrorKind }
+
+/// Maximum latitude supported by standard square Web Mercator tiles (~85.05112878 deg).
+pub const MERCATOR_MAX_LAT: F64 = 85.05112877980659
+/// Half-circumference of the WGS84 equator in meters (`pi * 6378137.0`).
+pub const MERCATOR_ORIGIN_SHIFT: F64 = 20037508.342789244
+
+const GEOHASH_BASE32: String = "0123456789bcdefghjkmnpqrstuvwxyz"
+
+/// Projects a WGS84 `(lon, lat)` coordinate (`EPSG:4326`) to Web Mercator `(x, y)` meters (`EPSG:3857`).
+/// Latitude is clamped to `[-MERCATOR_MAX_LAT, MERCATOR_MAX_LAT]` to avoid infinite projection at the poles.
+pub fun LonLatToWebMercator(c: Coord) -> Coord {
+	let lon = math.Clamp(c.x, -180.0, 180.0)
+	let lat = math.Clamp(c.y, -MERCATOR_MAX_LAT, MERCATOR_MAX_LAT)
+	let x = lon * MERCATOR_ORIGIN_SHIFT / 180.0
+	let latRad = DegToRad(lat)
+	let y = WGS84_A * math.Ln(math.Tan(math.PI * 0.25 + latRad * 0.5))
+	Coord.New(x, y)
+}
+
+/// Unprojects a Web Mercator `(x, y)` coordinate in meters (`EPSG:3857`) to WGS84 `(lon, lat)` degrees (`EPSG:4326`).
+pub fun WebMercatorToLonLat(c: Coord) -> Coord {
+	let lon = c.x / MERCATOR_ORIGIN_SHIFT * 180.0
+	let latRad = 2.0 * math.Atan(math.Exp(c.y / WGS84_A)) - math.HALF_PI
+	Coord.FromLonLat(lon, RadToDeg(latRad))
+}
+
+/// Projects a WGS84 bounding box (`EPSG:4326`) to Web Mercator (`EPSG:3857`).
+pub fun BBoxToWebMercator(bbox: BBox) -> BBox {
+	if bbox.IsEmpty() {
+		return bbox
+	}
+	let sw = LonLatToWebMercator(Coord.New(bbox.minX, bbox.minY))
+	let ne = LonLatToWebMercator(Coord.New(bbox.maxX, bbox.maxY))
+	BBox.New(sw.x, sw.y, ne.x, ne.y)
+}
+
+/// Unprojects a Web Mercator bounding box (`EPSG:3857`) to WGS84 (`EPSG:4326`).
+pub fun BBoxFromWebMercator(bbox: BBox) -> BBox {
+	if bbox.IsEmpty() {
+		return bbox
+	}
+	let sw = WebMercatorToLonLat(Coord.New(bbox.minX, bbox.minY))
+	let ne = WebMercatorToLonLat(Coord.New(bbox.maxX, bbox.maxY))
+	BBox.New(sw.x, sw.y, ne.x, ne.y)
+}
+
+/// Cardinal and intercardinal compass directions for Geohash neighbor lookups.
+pub enum Direction {
+	North
+	NorthEast
+	East
+	SouthEast
+	South
+	SouthWest
+	West
+	NorthWest
+}
+
+/// Decoded Geohash cell center, bounding box, and half-cell error margins in degrees.
+pub struct GeohashBox {
+	pub center: Coord
+	pub bbox: BBox
+	pub lonErr: F64
+	pub latErr: F64
+}
+
+/// All 8 surrounding Geohash neighbors of a cell.
+pub struct GeohashNeighborsResult {
+	pub north: String
+	pub northEast: String
+	pub east: String
+	pub southEast: String
+	pub south: String
+	pub southWest: String
+	pub west: String
+	pub northWest: String
+}
+
+fun GeohashCharValue(b: U8) -> I64 {
+	let c = if b >= b'A' && b <= b'Z' { b + 32u8 } else { b }
+	var i: I64 = 0
+	for i < 32 {
+		if GEOHASH_BASE32.ByteAt(i) == c {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+/// Encodes a WGS84 `(lon, lat)` coordinate into a Geohash string of length `precision` (`1..=12`).
+pub fun GeohashEncode(coord: Coord, precision: I64) -> String ! GeoError {
+	if precision < 1 || precision > 12 {
+		return .Err(GeoError.New(.InvalidGeohash, "geohash precision must be between 1 and 12"))
+	}
+	if !coord.IsFinite() || coord.x < -180.0 || coord.x > 180.0 || coord.y < -90.0 || coord.y > 90.0 {
+		return .Err(GeoError.New(.InvalidCoordinate, "geohash coordinate out of [-180,180] x [-90,90]"))
+	}
+
+	var minLon = -180.0
+	var maxLon = 180.0
+	var minLat = -90.0
+	var maxLat = 90.0
+	var isLon = true
+	var bit: I64 = 0
+	var ch: I64 = 0
+
+	let sb = StringBuilder.WithCapacity(precision)
+	for sb.Len() < precision {
+		if isLon {
+			let mid = (minLon + maxLon) * 0.5
+			if coord.x >= mid {
+				ch = (ch << 1) | 1
+				minLon = mid
+			} else {
+				ch = ch << 1
+				maxLon = mid
+			}
+		} else {
+			let mid = (minLat + maxLat) * 0.5
+			if coord.y >= mid {
+				ch = (ch << 1) | 1
+				minLat = mid
+			} else {
+				ch = ch << 1
+				maxLat = mid
+			}
+		}
+		isLon = !isLon
+		bit += 1
+		if bit == 5 {
+			sb.AppendByte(GEOHASH_BASE32.ByteAt(ch))
+			bit = 0
+			ch = 0
+		}
+	}
+	.Ok(sb.Build())
+}
+
+/// Decodes a Geohash string into its center coordinate, bounding box, and half-cell errors.
+pub fun GeohashDecode(hash: String) -> GeohashBox ! GeoError {
+	let n = hash.Len()
+	if n < 1 || n > 12 {
+		return .Err(GeoError.New(.InvalidGeohash, "geohash length must be between 1 and 12"))
+	}
+
+	var minLon = -180.0
+	var maxLon = 180.0
+	var minLat = -90.0
+	var maxLat = 90.0
+	var isLon = true
+
+	var i: I64 = 0
+	for i < n {
+		let val = GeohashCharValue(hash.ByteAt(i))
+		if val < 0 {
+			return .Err(GeoError.At(.InvalidGeohash, i, "invalid base32 character in geohash"))
+		}
+		var mask: I64 = 16
+		for mask > 0 {
+			if isLon {
+				let mid = (minLon + maxLon) * 0.5
+				if (val & mask) != 0 {
+					minLon = mid
+				} else {
+					maxLon = mid
+				}
+			} else {
+				let mid = (minLat + maxLat) * 0.5
+				if (val & mask) != 0 {
+					minLat = mid
+				} else {
+					maxLat = mid
+				}
+			}
+			isLon = !isLon
+			mask = mask >> 1
+		}
+		i += 1
+	}
+
+	let lonErr = (maxLon - minLon) * 0.5
+	let latErr = (maxLat - minLat) * 0.5
+	let center = Coord.FromLonLat((minLon + maxLon) * 0.5, (minLat + maxLat) * 0.5)
+	.Ok(GeohashBox{
+		center: center
+		bbox: BBox.New(minLon, minLat, maxLon, maxLat)
+		lonErr: lonErr
+		latErr: latErr
+	})
+}
+
+fun StepGeohashCell(decoded: GeohashBox, precision: I64, dLonCells: F64, dLatCells: F64) -> String ! GeoError {
+	var lon = decoded.center.x + dLonCells * decoded.lonErr * 2.0
+	var lat = decoded.center.y + dLatCells * decoded.latErr * 2.0
+	if lon > 180.0 {
+		lon -= 360.0
+	} else if lon < -180.0 {
+		lon += 360.0
+	}
+	if lat > 90.0 {
+		lat = 90.0 - decoded.latErr * 0.5
+	} else if lat < -90.0 {
+		lat = -90.0 + decoded.latErr * 0.5
+	}
+	GeohashEncode(Coord.FromLonLat(lon, lat), precision)
+}
+
+/// Computes the adjacent Geohash cell in direction `dir` (handling antimeridian wrapping).
+pub fun GeohashNeighbor(hash: String, dir: Direction) -> String ! GeoError {
+	let decoded = try GeohashDecode(hash)
+	let prec = hash.Len()
+	match dir {
+		.North => StepGeohashCell(decoded, prec, 0.0, 1.0)
+		.NorthEast => StepGeohashCell(decoded, prec, 1.0, 1.0)
+		.East => StepGeohashCell(decoded, prec, 1.0, 0.0)
+		.SouthEast => StepGeohashCell(decoded, prec, 1.0, -1.0)
+		.South => StepGeohashCell(decoded, prec, 0.0, -1.0)
+		.SouthWest => StepGeohashCell(decoded, prec, -1.0, -1.0)
+		.West => StepGeohashCell(decoded, prec, -1.0, 0.0)
+		.NorthWest => StepGeohashCell(decoded, prec, -1.0, 1.0)
+	}
+}
+
+/// Computes all 8 surrounding Geohash neighbors of `hash`.
+pub fun GeohashNeighbors(hash: String) -> GeohashNeighborsResult ! GeoError {
+	let decoded = try GeohashDecode(hash)
+	let prec = hash.Len()
+	let n = try StepGeohashCell(decoded, prec, 0.0, 1.0)
+	let ne = try StepGeohashCell(decoded, prec, 1.0, 1.0)
+	let e = try StepGeohashCell(decoded, prec, 1.0, 0.0)
+	let se = try StepGeohashCell(decoded, prec, 1.0, -1.0)
+	let s = try StepGeohashCell(decoded, prec, 0.0, -1.0)
+	let sw = try StepGeohashCell(decoded, prec, -1.0, -1.0)
+	let w = try StepGeohashCell(decoded, prec, -1.0, 0.0)
+	let nw = try StepGeohashCell(decoded, prec, -1.0, 1.0)
+	.Ok(GeohashNeighborsResult{
+		north: n
+		northEast: ne
+		east: e
+		southEast: se
+		south: s
+		southWest: sw
+		west: w
+		northWest: nw
+	})
+}

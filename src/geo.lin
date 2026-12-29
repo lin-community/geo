@@ -1,0 +1,124 @@
+//! Pure-Lin GIS geometry, WGS84 geodesy, computational geometry, WKT/GeoJSON/WKB codecs,
+//! and bulk-loaded STR R-Tree spatial index (`geo`).
+//!
+//! Submodules (strict acyclic DAG):
+//! - `geo.geom`: `Coord`, `BBox`, `Point`, `LineString`, `Polygon`, Multi-geometries, `Geometry`, `Feature`, `FeatureCollection`, `GeoError`
+//! - `geo.geodesy`: Haversine, WGS84 Vincenty inverse/direct, bearings, destination/midpoint, spherical polygon area, Web Mercator, Geohash
+//! - `geo.algo`: Shewchuk exact `Orient2D`, segment intersection, Point-in-Polygon (ray-cast + winding-number), shoelace area/centroid, Convex Hull, Douglas-Peucker
+//! - `geo.format`: WKT, RFC 7946 GeoJSON, and ISO/OGC WKB (LE/BE + hex) parsers & serializers
+//! - `geo.index`: Bulk-loaded STR `RTree[T]`, dynamic insert, bbox window query, best-first k-NN, Euclidean & geodesic radius search
+
+// --- geom ---
+pub import geo.geom {
+	BBox
+	Coord
+	Feature
+	FeatureCollection
+	GeoError
+	GeoErrorKind
+	Geometry
+	LineString
+	MultiLineString
+	MultiPoint
+	MultiPolygon
+	Point
+	Polygon
+}
+
+// --- geodesy ---
+pub import geo.geodesy {
+	BBoxFromWebMercator
+	BBoxToWebMercator
+	DegToRad
+	DestinationPoint
+	Direction
+	EARTH_MEAN_RADIUS_M
+	FinalBearing
+	GeodesicMidpoint
+	GeohashBox
+	GeohashDecode
+	GeohashEncode
+	GeohashNeighbor
+	GeohashNeighbors
+	GeohashNeighborsResult
+	HaversineDistance
+	InitialBearing
+	LonLatToWebMercator
+	MERCATOR_MAX_LAT
+	MERCATOR_ORIGIN_SHIFT
+	NormalizeBearing
+	NormalizeLon
+	RadToDeg
+	SphericalLineLength
+	SphericalPolygonArea
+	SphericalRingArea
+	SphericalRingSignedArea
+	VincentyDirect
+	VincentyDistance
+	VincentyInverse
+	VincentyResult
+	WGS84_A
+	WGS84_AUTHALIC_RADIUS_M
+	WGS84_B
+	WGS84_F
+	WebMercatorToLonLat
+}
+
+// --- algo ---
+pub import geo.algo {
+	ClosestPointOnSegment
+	ConvexHull
+	ConvexHullPolygon
+	GeometryCentroid
+	Orient
+	Orient2D
+	Orientation
+	PointInPolygon
+	PointInPolygonRayCast
+	PointInRingRayCast
+	PointInRingWinding
+	PointLocation
+	PointOnSegment
+	PointToLineStringDist
+	PointToSegmentDist
+	PointToSegmentDistSq
+	PolygonArea
+	PolygonCentroid
+	PolygonContains
+	PolygonCovers
+	RingArea
+	RingCentroid
+	RingSignedArea
+	SegmentIntersection
+	SegmentIntersectionKind
+	SegmentsIntersect
+	SimplifyDouglasPeucker
+	SimplifyLineString
+}
+
+// --- format ---
+pub import geo.format {
+	ByteOrder
+	FeatureCollectionToGeoJson
+	FeatureCollectionToJsonValue
+	FeatureToGeoJson
+	FeatureToJsonValue
+	GeoJsonObject
+	GeometryToGeoJson
+	GeometryToJsonValue
+	ParseGeoJson
+	ParseGeoJsonFeature
+	ParseGeoJsonFeatureCollection
+	ParseGeoJsonGeometry
+	ParseWkb
+	ParseWkbHex
+	ParseWkt
+	ToWkb
+	ToWkbBE
+	ToWkbHex
+	ToWkbLE
+	ToWkt
+}
+
+// --- index ---
+pub import geo.index { GeodesicMinDistToBBox; NearestResult; RTree; RTreeEntry }

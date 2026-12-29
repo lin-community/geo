@@ -1,0 +1,393 @@
+//! Exact adaptive 2D orientation predicate (Shewchuk error-free expansion arithmetic),
+//! segment-segment intersection, and point-to-segment distance algorithms.
+
+import core.math
+import geo.geom { Coord; LineString }
+
+/// Relative orientation of three 2D points `(a, b, c)`.
+pub enum Orientation {
+	Collinear
+	CounterClockwise
+	Clockwise
+}
+
+def Orientation: Eq {
+	pub fun Eq(self, other: Orientation) -> Bool {
+		let a = match self {
+			.Collinear => 0
+			.CounterClockwise => 1
+			.Clockwise => 2
+		}
+		let b = match other {
+			.Collinear => 0
+			.CounterClockwise => 1
+			.Clockwise => 2
+		}
+		a == b
+	}
+}
+
+// --- Shewchuk Error-Free Floating-Point Expansion Arithmetic ---
+
+const SPLITTER: F64 = 134217729.0
+const CCW_ERRBOUND_A: F64 = 3.3306690738754716e-16
+
+struct PairF64 {
+	hi: F64
+	lo: F64
+}
+
+@Inline
+fun TwoSum(a: F64, b: F64) -> PairF64 {
+	let x = a + b
+	let bVirt = x - a
+	let aVirt = x - bVirt
+	let bRound = b - bVirt
+	let aRound = a - aVirt
+	PairF64{ hi: x; lo: aRound + bRound }
+}
+
+@Inline
+fun TwoDiff(a: F64, b: F64) -> PairF64 {
+	let x = a - b
+	let bVirt = a - x
+	let aVirt = x + bVirt
+	let bRound = bVirt - b
+	let aRound = a - aVirt
+	PairF64{ hi: x; lo: aRound + bRound }
+}
+
+@Inline
+fun SplitF64(a: F64) -> PairF64 {
+	let c = SPLITTER * a
+	let aBig = c - a
+	let hi = c - aBig
+	let lo = a - hi
+	PairF64{ hi: hi; lo: lo }
+}
+
+@Inline
+fun TwoProduct(a: F64, b: F64) -> PairF64 {
+	let x = a * b
+	let sa = SplitF64(a)
+	let sb = SplitF64(b)
+	let err1 = x - sa.hi * sb.hi
+	let err2 = err1 - sa.lo * sb.hi
+	let err3 = err2 - sa.hi * sb.lo
+	let y = sa.lo * sb.lo - err3
+	PairF64{ hi: x; lo: y }
+}
+
+fun GrowExpansion(e: Slice[F64], b: F64) -> List[F64] {
+	var out = List[F64].WithCapacity(e.Len() + 1)
+	var q = b
+	var i: I64 = 0
+	for i < e.Len() {
+		let s = TwoSum(q, e[i])
+		q = s.hi
+		if s.lo != 0.0 {
+			out.Push(s.lo)
+		}
+		i += 1
+	}
+	if q != 0.0 || out.Len() == 0 {
+		out.Push(q)
+	}
+	out
+}
+
+fun ExpansionSum(e: Slice[F64], f: Slice[F64]) -> List[F64] {
+	var acc = List[F64].WithCapacity(e.Len() + f.Len())
+	var i: I64 = 0
+	for i < e.Len() {
+		acc.Push(e[i])
+		i += 1
+	}
+	var j: I64 = 0
+	for j < f.Len() {
+		acc = GrowExpansion(acc.AsSlice(), f[j])
+		j += 1
+	}
+	acc
+}
+
+fun ScaleExpansion(e: Slice[F64], b: F64) -> List[F64] {
+	var out = List[F64].WithCapacity(e.Len() * 2)
+	if e.Len() == 0 {
+		out.Push(0.0)
+		return out
+	}
+	let p0 = TwoProduct(e[0], b)
+	var q = p0.hi
+	if p0.lo != 0.0 {
+		out.Push(p0.lo)
+	}
+	var i: I64 = 1
+	for i < e.Len() {
+		let prod = TwoProduct(e[i], b)
+		let s1 = TwoSum(q, prod.lo)
+		if s1.lo != 0.0 {
+			out.Push(s1.lo)
+		}
+		let s2 = TwoSum(prod.hi, s1.hi)
+		q = s2.hi
+		if s2.lo != 0.0 {
+			out.Push(s2.lo)
+		}
+		i += 1
+	}
+	if q != 0.0 || out.Len() == 0 {
+		out.Push(q)
+	}
+	out
+}
+
+fun NegateExpansion(e: Slice[F64]) -> List[F64] {
+	var out = List[F64].WithCapacity(e.Len())
+	var i: I64 = 0
+	for i < e.Len() {
+		out.Push(-e[i])
+		i += 1
+	}
+	out
+}
+
+fun ExpansionSignValue(e: Slice[F64]) -> F64 {
+	var i = e.Len() - 1
+	for i >= 0 {
+		if e[i] != 0.0 {
+			return e[i]
+		}
+		i -= 1
+	}
+	0.0
+}
+
+fun ExactPairProduct(p: PairF64, q: PairF64) -> List[F64] {
+	var pe: List[F64] = []
+	if p.lo != 0.0 {
+		pe.Push(p.lo)
+	}
+	pe.Push(p.hi)
+	let termHi = ScaleExpansion(pe.AsSlice(), q.hi)
+	if q.lo == 0.0 {
+		return termHi
+	}
+	let termLo = ScaleExpansion(pe.AsSlice(), q.lo)
+	ExpansionSum(termHi.AsSlice(), termLo.AsSlice())
+}
+
+fun Orient2DExact(a: Coord, b: Coord, c: Coord) -> F64 {
+	let acx = TwoDiff(a.x, c.x)
+	let bcx = TwoDiff(b.x, c.x)
+	let acy = TwoDiff(a.y, c.y)
+	let bcy = TwoDiff(b.y, c.y)
+
+	let left = ExactPairProduct(acx, bcy)
+	let right = ExactPairProduct(acy, bcx)
+	let negRight = NegateExpansion(right.AsSlice())
+	let diff = ExpansionSum(left.AsSlice(), negRight.AsSlice())
+	ExpansionSignValue(diff.AsSlice())
+}
+
+/// Adaptive exact 2D orientation determinant `det([a - c, b - c])`.
+///
+/// Returns:
+/// - `> 0.0` if `(a, b, c)` makes a counter-clockwise (left) turn,
+/// - `< 0.0` if `(a, b, c)` makes a clockwise (right) turn,
+/// - `0.0` if `(a, b, c)` are strictly collinear.
+///
+/// Uses a fast floating-point filter with Shewchuk error-free expansion fallback so the
+/// sign is exact even for nearly-collinear IEEE-754 coordinates.
+pub fun Orient2D(a: Coord, b: Coord, c: Coord) -> F64 {
+	let detLeft = (a.x - c.x) * (b.y - c.y)
+	let detRight = (a.y - c.y) * (b.x - c.x)
+	let det = detLeft - detRight
+
+	var detSum = 0.0
+	if detLeft > 0.0 {
+		if detRight <= 0.0 {
+			return det
+		}
+		detSum = detLeft + detRight
+	} else if detLeft < 0.0 {
+		if detRight >= 0.0 {
+			return det
+		}
+		detSum = -detLeft - detRight
+	} else {
+		return det
+	}
+
+	let errBound = CCW_ERRBOUND_A * detSum
+	if det >= errBound || -det >= errBound {
+		return det
+	}
+	Orient2DExact(a, b, c)
+}
+
+/// Classifies the orientation of three 2D points `(a, b, c)` using exact `Orient2D`.
+pub fun Orient(a: Coord, b: Coord, c: Coord) -> Orientation {
+	let d = Orient2D(a, b, c)
+	if d > 0.0 {
+		.CounterClockwise
+	} else if d < 0.0 {
+		.Clockwise
+	} else {
+		.Collinear
+	}
+}
+
+/// Returns `true` if point `p` lies strictly on or at the endpoints of closed segment `[a, b]`.
+pub fun PointOnSegment(p: Coord, a: Coord, b: Coord) -> Bool {
+	if Orient2D(a, b, p) != 0.0 {
+		return false
+	}
+	let minX = if a.x < b.x { a.x } else { b.x }
+	let maxX = if a.x > b.x { a.x } else { b.x }
+	let minY = if a.y < b.y { a.y } else { b.y }
+	let maxY = if a.y > b.y { a.y } else { b.y }
+	p.x >= minX && p.x <= maxX && p.y >= minY && p.y <= maxY
+}
+
+/// Result of computing the intersection of two closed 2D line segments.
+pub enum SegmentIntersectionKind {
+	/// Segments are disjoint.
+	None
+	/// Segments meet at a single point (proper crossing, T-junction, or shared endpoint).
+	Point(Coord)
+	/// Collinear segments overlap along a closed sub-segment `[p0, p1]`.
+	Overlap(Coord, Coord)
+}
+
+fun CoordLess(a: Coord, b: Coord) -> Bool {
+	if a.x != b.x { a.x < b.x } else { a.y < b.y }
+}
+
+/// Returns `true` if closed segments `[a1, a2]` and `[b1, b2]` intersect (including endpoints and collinear overlap).
+pub fun SegmentsIntersect(a1: Coord, a2: Coord, b1: Coord, b2: Coord) -> Bool {
+	let o1 = Orient(a1, a2, b1)
+	let o2 = Orient(a1, a2, b2)
+	let o3 = Orient(b1, b2, a1)
+	let o4 = Orient(b1, b2, a2)
+
+	if o1 != o2 && o3 != o4 {
+		return true
+	}
+	if o1 == .Collinear && PointOnSegment(b1, a1, a2) {
+		return true
+	}
+	if o2 == .Collinear && PointOnSegment(b2, a1, a2) {
+		return true
+	}
+	if o3 == .Collinear && PointOnSegment(a1, b1, b2) {
+		return true
+	}
+	if o4 == .Collinear && PointOnSegment(a2, b1, b2) {
+		return true
+	}
+	false
+}
+
+/// Computes the exact intersection (none, single point, or collinear overlap segment)
+/// between closed segments `[a1, a2]` and `[b1, b2]`.
+pub fun SegmentIntersection(a1: Coord, a2: Coord, b1: Coord, b2: Coord) -> SegmentIntersectionKind {
+	if !SegmentsIntersect(a1, a2, b1, b2) {
+		return .None
+	}
+
+	let o1 = Orient(a1, a2, b1)
+	let o2 = Orient(a1, a2, b2)
+	let o3 = Orient(b1, b2, a1)
+	let o4 = Orient(b1, b2, a2)
+
+	// Degenerate zero-length segment cases
+	if a1 == a2 {
+		return .Point(a1)
+	}
+	if b1 == b2 {
+		return .Point(b1)
+	}
+
+	// Collinear overlap or single shared collinear endpoint
+	if o1 == .Collinear && o2 == .Collinear {
+		let pMin = if CoordLess(a1, a2) { a1 } else { a2 }
+		let pMax = if CoordLess(a1, a2) { a2 } else { a1 }
+		let qMin = if CoordLess(b1, b2) { b1 } else { b2 }
+		let qMax = if CoordLess(b1, b2) { b2 } else { b1 }
+		let lo = if CoordLess(pMin, qMin) { qMin } else { pMin }
+		let hi = if CoordLess(pMax, qMax) { pMax } else { qMax }
+		if lo == hi {
+			return .Point(lo)
+		}
+		return .Overlap(lo, hi)
+	}
+
+	// Endpoint touch
+	if o1 == .Collinear && PointOnSegment(b1, a1, a2) {
+		return .Point(b1)
+	}
+	if o2 == .Collinear && PointOnSegment(b2, a1, a2) {
+		return .Point(b2)
+	}
+	if o3 == .Collinear && PointOnSegment(a1, b1, b2) {
+		return .Point(a1)
+	}
+	if o4 == .Collinear && PointOnSegment(a2, b1, b2) {
+		return .Point(a2)
+	}
+
+	// Proper crossing: solve a1 + t*(a2 - a1) = b1 + u*(b2 - b1)
+	let r = a2.Sub(a1)
+	let s = b2.Sub(b1)
+	let denom = r.Cross(s)
+	if denom == 0.0 {
+		return .Point(a1)
+	}
+	let t = math.Clamp(b1.Sub(a1).Cross(s) / denom, 0.0, 1.0)
+	.Point(Coord.New(a1.x + t * r.x, a1.y + t * r.y))
+}
+
+/// Returns the closest point on closed segment `[a, b]` to `p`.
+pub fun ClosestPointOnSegment(p: Coord, a: Coord, b: Coord) -> Coord {
+	let dx = b.x - a.x
+	let dy = b.y - a.y
+	let lenSq = dx * dx + dy * dy
+	if lenSq == 0.0 {
+		return a
+	}
+	let t = math.Clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / lenSq, 0.0, 1.0)
+	Coord.New(a.x + t * dx, a.y + t * dy)
+}
+
+/// Returns the squared Euclidean distance from point `p` to closed segment `[a, b]`.
+pub fun PointToSegmentDistSq(p: Coord, a: Coord, b: Coord) -> F64 {
+	let closest = ClosestPointOnSegment(p, a, b)
+	p.DistSq(closest)
+}
+
+/// Returns the Euclidean distance from point `p` to closed segment `[a, b]`.
+pub fun PointToSegmentDist(p: Coord, a: Coord, b: Coord) -> F64 {
+	math.Sqrt(PointToSegmentDistSq(p, a, b))
+}
+
+/// Returns the minimum Euclidean distance from point `p` to `line`, or `.None` if `line` is empty.
+pub fun PointToLineStringDist(p: Coord, line: LineString) -> ?F64 {
+	let n = line.coords.Len()
+	if n == 0 {
+		return .None
+	}
+	if n == 1 {
+		return .Some(p.Dist(line.coords[0]))
+	}
+	var bestSq = PointToSegmentDistSq(p, line.coords[0], line.coords[1])
+	var i: I64 = 2
+	for i < n {
+		let dSq = PointToSegmentDistSq(p, line.coords[i - 1], line.coords[i])
+		if dSq < bestSq {
+			bestSq = dSq
+		}
+		i += 1
+	}
+	.Some(math.Sqrt(bestSq))
+}

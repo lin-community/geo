@@ -1,0 +1,204 @@
+//! Unit and property tests for exact orientation predicate, segment intersection,
+//! Point-in-Polygon (ray-casting + winding-number with holes & boundary),
+//! shoelace area/centroid, Convex Hull, and Douglas-Peucker simplification.
+
+@file:When(BuildTarget.IS_TEST)
+
+import core.math
+import std.testing
+
+@Test
+fun TestExactOrient2DAndSegmentIntersection(t: ^testing.Test) {
+	let a = Coord.New(0.0, 0.0)
+	let b = Coord.New(1.0, 0.0)
+	let c = Coord.New(0.0, 1.0)
+	t.Equal(Orient(a, b, c), .CounterClockwise)
+	t.Equal(Orient(a, c, b), .Clockwise)
+	t.Equal(Orient(a, b, Coord.New(2.0, 0.0)), .Collinear)
+
+	// Pathological near-collinear IEEE-754 case where naive (a.x-c.x)*(b.y-c.y) - (a.y-c.y)*(b.x-c.x)
+	// suffers catastrophic cancellation:
+	// p0 = (0, 0), p1 = (1e-8, 1e-8), p2 = (1.0, 1.0 + 1e-15) => exact det = 1e-8 * (1 + 1e-15) - 1e-8 * 1 = +1e-23 > 0
+	let p0 = Coord.New(0.0, 0.0)
+	let p1 = Coord.New(1e-8, 1e-8)
+	let p2 = Coord.New(1.0, 1.0 + 1e-15)
+	t.Equal(Orient(p0, p1, p2), .CounterClockwise)
+	t.Equal(Orient(p1, p0, p2), .Clockwise)
+
+	// Exact collinearity with non-trivial fractions
+	let q0 = Coord.New(1.0, 1.0)
+	let q1 = Coord.New(1.0 + 1e-12, 1.0 + 1e-12)
+	let q2 = Coord.New(1.0 + 2e-12, 1.0 + 2e-12)
+	t.Equal(Orient(q0, q1, q2), .Collinear)
+
+	// Proper crossing
+	match SegmentIntersection(Coord.New(0.0, 0.0), Coord.New(4.0, 4.0), Coord.New(0.0, 4.0), Coord.New(4.0, 0.0)) {
+		.Point(pt) => t.Assert(pt.ApproxEq(Coord.New(2.0, 2.0), 1e-12))
+		_ => t.Fail("expected proper crossing at (2, 2)")
+	}
+
+	// Collinear overlap
+	match SegmentIntersection(Coord.New(0.0, 0.0), Coord.New(5.0, 0.0), Coord.New(2.0, 0.0), Coord.New(8.0, 0.0)) {
+		.Overlap(lo, hi) => {
+			t.Equal(lo, Coord.New(2.0, 0.0))
+			t.Equal(hi, Coord.New(5.0, 0.0))
+		}
+		_ => t.Fail("expected collinear overlap [2, 5]")
+	}
+
+	// T-junction
+	match SegmentIntersection(Coord.New(0.0, 0.0), Coord.New(4.0, 0.0), Coord.New(2.0, 0.0), Coord.New(2.0, 3.0)) {
+		.Point(pt) => t.Equal(pt, Coord.New(2.0, 0.0))
+		_ => t.Fail("expected T-junction at (2, 0)")
+	}
+
+	// Disjoint parallel segments
+	t.Assert(!SegmentsIntersect(Coord.New(0.0, 0.0), Coord.New(4.0, 0.0), Coord.New(0.0, 1.0), Coord.New(4.0, 1.0)))
+
+	// Point-to-segment distance
+	t.Assert(math.Abs(PointToSegmentDist(Coord.New(2.0, 3.0), Coord.New(0.0, 0.0), Coord.New(4.0, 0.0)) - 3.0) < 1e-12)
+	t.Assert(math.Abs(PointToSegmentDist(Coord.New(-3.0, 4.0), Coord.New(0.0, 0.0), Coord.New(4.0, 0.0)) - 5.0) < 1e-12)
+	let lineDist = t.AssertSome(PointToLineStringDist(
+		Coord.New(5.0, 2.0),
+		LineString.New([Coord.New(0.0, 0.0), Coord.New(5.0, 0.0), Coord.New(5.0, 10.0)]),
+	))
+	t.Assert(math.Abs(lineDist) < 1e-12)
+}
+
+@Test
+fun TestPointInPolygonWithHolesAndBoundary(t: ^testing.Test) {
+	// 10x10 square with a 4x4 hole in [3,7]x[3,7] and a 1x1 hole in [1,2]x[8,9]
+	let ext = [
+		Coord.New(0.0, 0.0), Coord.New(10.0, 0.0), Coord.New(10.0, 10.0), Coord.New(0.0, 10.0),
+		Coord.New(0.0, 0.0),
+	]
+	let hole1 = [
+		Coord.New(3.0, 3.0), Coord.New(3.0, 7.0), Coord.New(7.0, 7.0), Coord.New(7.0, 3.0),
+		Coord.New(3.0, 3.0),
+	]
+	let hole2 = [
+		Coord.New(1.0, 8.0), Coord.New(2.0, 8.0), Coord.New(2.0, 9.0), Coord.New(1.0, 9.0),
+		Coord.New(1.0, 8.0),
+	]
+	let poly = Polygon.WithHoles(ext, [hole1, hole2])
+
+	// Area = 100 - 16 - 1 = 83
+	t.Assert(math.Abs(PolygonArea(poly) - 83.0) < 1e-12)
+
+	// Strictly inside outer, outside holes
+	t.Equal(PointInPolygon(Coord.New(1.0, 1.0), poly), .Inside)
+	t.Equal(PointInPolygonRayCast(Coord.New(1.0, 1.0), poly), .Inside)
+	t.Assert(PolygonContains(poly, Coord.New(1.0, 1.0)))
+	t.Assert(PolygonCovers(poly, Coord.New(1.0, 1.0)))
+
+	// Inside hole1 -> Outside
+	t.Equal(PointInPolygon(Coord.New(5.0, 5.0), poly), .Outside)
+	t.Equal(PointInPolygonRayCast(Coord.New(5.0, 5.0), poly), .Outside)
+	t.Assert(!PolygonCovers(poly, Coord.New(5.0, 5.0)))
+
+	// Inside hole2 -> Outside
+	t.Equal(PointInPolygon(Coord.New(1.5, 8.5), poly), .Outside)
+	t.Equal(PointInPolygonRayCast(Coord.New(1.5, 8.5), poly), .Outside)
+
+	// On exterior boundary & vertex -> Boundary (Covers=true, Contains=false)
+	t.Equal(PointInPolygon(Coord.New(0.0, 5.0), poly), .Boundary)
+	t.Equal(PointInPolygonRayCast(Coord.New(0.0, 5.0), poly), .Boundary)
+	t.Equal(PointInPolygon(Coord.New(10.0, 10.0), poly), .Boundary)
+	t.Assert(!PolygonContains(poly, Coord.New(0.0, 5.0)))
+	t.Assert(PolygonCovers(poly, Coord.New(0.0, 5.0)))
+
+	// On hole boundary & vertex -> Boundary
+	t.Equal(PointInPolygon(Coord.New(3.0, 5.0), poly), .Boundary)
+	t.Equal(PointInPolygonRayCast(Coord.New(3.0, 5.0), poly), .Boundary)
+	t.Equal(PointInPolygon(Coord.New(7.0, 7.0), poly), .Boundary)
+
+	// Concave comb polygon cross-checking RayCast == Winding across a 21x21 grid (441 points)
+	let comb = Polygon.New([
+		Coord.New(0.0, 0.0), Coord.New(10.0, 0.0), Coord.New(10.0, 10.0), Coord.New(8.0, 10.0),
+		Coord.New(8.0, 4.0), Coord.New(6.0, 4.0), Coord.New(6.0, 10.0), Coord.New(4.0, 10.0),
+		Coord.New(4.0, 4.0), Coord.New(2.0, 4.0), Coord.New(2.0, 10.0), Coord.New(0.0, 10.0),
+		Coord.New(0.0, 0.0),
+	])
+	var gx: I64 = -1
+	for gx <= 11 {
+		var gy: I64 = -1
+		for gy <= 11 {
+			let pt = Coord.New(gx as F64, gy as F64)
+			t.Equal(PointInPolygon(pt, comb), PointInPolygonRayCast(pt, comb))
+			let ptHalf = Coord.New(gx as F64 + 0.5, gy as F64 + 0.5)
+			t.Equal(PointInPolygon(ptHalf, comb), PointInPolygonRayCast(ptHalf, comb))
+			gy += 1
+		}
+		gx += 1
+	}
+
+	// Centroid with asymmetric hole shifts away from hole
+	let symPoly = Polygon.WithHoles(ext, [hole1])
+	let symC = t.AssertSome(PolygonCentroid(symPoly))
+	t.Assert(symC.ApproxEq(Coord.New(5.0, 5.0), 1e-12))
+	let asymC = t.AssertSome(PolygonCentroid(poly))
+	t.Assert(asymC.x > 5.0 && asymC.y < 5.0)
+}
+
+@Test
+fun TestConvexHullAndDouglasPeucker(t: ^testing.Test) {
+	// Generate 200 deterministic pseudo-random points
+	let pts = List[Coord].WithCapacity(200)
+	var seed: U64 = 0x123456789ABCDEF0u64
+	var i: I64 = 0
+	for i < 200 {
+		seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+		let rx = (seed >> 33u64) as F64 / 2147483648.0 * 100.0 - 50.0
+		seed = seed * 6364136223846793005u64 + 1442695040888963407u64
+		let ry = (seed >> 33u64) as F64 / 2147483648.0 * 100.0 - 50.0
+		pts.Push(Coord.New(rx, ry))
+		i += 1
+	}
+
+	let hull = ConvexHull(pts.AsSlice())
+	t.Assert(hull.Len() >= 3)
+	// Every triple on hull must be strictly CCW
+	var h: I64 = 0
+	for h < hull.Len() {
+		let a = hull[h]
+		let b = hull[(h + 1) % hull.Len()]
+		let c = hull[(h + 2) % hull.Len()]
+		t.Equal(Orient(a, b, c), .CounterClockwise)
+		h += 1
+	}
+	// Every input point must be covered by the hull polygon
+	let hullPoly = ConvexHullPolygon(pts.AsSlice())
+	i = 0
+	for i < pts.Len() {
+		t.Assert(PolygonCovers(hullPoly, pts[i]))
+		i += 1
+	}
+
+	// Degenerate hulls: collinear points collapse to 2 endpoints
+	let col = ConvexHull([Coord.New(0.0, 0.0), Coord.New(1.0, 1.0), Coord.New(2.0, 2.0), Coord.New(1.0, 1.0)])
+	t.Equal(col.Len(), 2)
+	t.Equal(col[0], Coord.New(0.0, 0.0))
+	t.Equal(col[1], Coord.New(2.0, 2.0))
+
+	// Douglas-Peucker on a straight noisy line + large 2000-vertex sine wave (iterative, no stack overflow)
+	let straight = [
+		Coord.New(0.0, 0.0), Coord.New(1.0, 0.05), Coord.New(2.0, -0.04), Coord.New(3.0, 0.02),
+		Coord.New(4.0, 0.0),
+	]
+	let simp = SimplifyDouglasPeucker(straight.AsSlice(), 0.1)
+	t.Equal(simp.Len(), 2)
+	t.Equal(simp[0], Coord.New(0.0, 0.0))
+	t.Equal(simp[1], Coord.New(4.0, 0.0))
+
+	let wave = List[Coord].WithCapacity(2000)
+	i = 0
+	for i < 2000 {
+		let x = i as F64 * 0.05
+		wave.Push(Coord.New(x, math.Sin(x) * 5.0))
+		i += 1
+	}
+	let waveSimp = SimplifyLineString(LineString.New(wave), 0.2)
+	t.Assert(waveSimp.Len() < 400 && waveSimp.Len() > 20)
+	t.Equal(waveSimp.coords[0], wave[0])
+	t.Equal(waveSimp.coords[waveSimp.Len() - 1], wave[1999])
+}

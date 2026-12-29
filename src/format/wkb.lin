@@ -1,0 +1,471 @@
+//! ISO/OGC Well-Known Binary (WKB) 2D parser and serializer supporting little-endian (NDR)
+//! and big-endian (XDR) encodings with fail-closed bounds, allocation, and depth checks.
+
+import core.bits
+import core.math
+import core.mem
+import geo.geom {
+	Coord
+	GeoError
+	GeoErrorKind
+	Geometry
+	LineString
+	MultiLineString
+	MultiPoint
+	MultiPolygon
+	Point
+	Polygon
+}
+
+const MAX_WKB_DEPTH: I64 = 64
+
+const WKB_BIG_ENDIAN: U8 = 0u8
+const WKB_LITTLE_ENDIAN: U8 = 1u8
+
+const WKB_POINT: U32 = 1u32
+const WKB_LINESTRING: U32 = 2u32
+const WKB_POLYGON: U32 = 3u32
+const WKB_MULTIPOINT: U32 = 4u32
+const WKB_MULTILINESTRING: U32 = 5u32
+const WKB_MULTIPOLYGON: U32 = 6u32
+const WKB_GEOMETRYCOLLECTION: U32 = 7u32
+
+/// Byte order for ISO/OGC WKB serialization.
+pub enum ByteOrder {
+	/// Network byte order (XDR, byte `0x00`).
+	BigEndian
+	/// Intel byte order (NDR, byte `0x01`).
+	LittleEndian
+}
+
+struct WkbReader {
+	data: Slice[U8]
+	pos: I64
+	depth: I64
+}
+
+def WkbReader {
+	fun Remaining(self) -> I64 {
+		self.data.Len() - self.pos
+	}
+
+	fun ReadU8(var self) -> U8 ! GeoError {
+		if self.Remaining() < 1 {
+			return .Err(GeoError.At(.BufferTooShort, self.pos, "unexpected end of WKB buffer reading byte order"))
+		}
+		let b = self.data[self.pos]
+		self.pos += 1
+		.Ok(b)
+	}
+
+	fun ReadU32(var self, le: Bool) -> U32 ! GeoError {
+		if self.Remaining() < 4 {
+			return .Err(GeoError.At(.BufferTooShort, self.pos, "unexpected end of WKB buffer reading u32"))
+		}
+		let opt = if le {
+			bits.ReadU32LE(self.data, self.pos)
+		} else {
+			bits.ReadU32BE(self.data, self.pos)
+		}
+		match opt {
+			.Some(v) => {
+				self.pos += 4
+				.Ok(v)
+			}
+			.None => .Err(GeoError.At(.BufferTooShort, self.pos, "truncated u32 in WKB"))
+		}
+	}
+
+	fun ReadF64(var self, le: Bool) -> F64 ! GeoError {
+		if self.Remaining() < 8 {
+			return .Err(GeoError.At(.BufferTooShort, self.pos, "unexpected end of WKB buffer reading f64"))
+		}
+		let opt = if le {
+			bits.ReadU64LE(self.data, self.pos)
+		} else {
+			bits.ReadU64BE(self.data, self.pos)
+		}
+		match opt {
+			.Some(raw) => {
+				let v = unsafe mem.BitCast[F64, U64](raw)
+				if !math.IsFinite(v) {
+					return .Err(GeoError.At(.InvalidCoordinate, self.pos, "non-finite IEEE-754 float in WKB"))
+				}
+				self.pos += 8
+				.Ok(v)
+			}
+			.None => .Err(GeoError.At(.BufferTooShort, self.pos, "truncated f64 in WKB"))
+		}
+	}
+
+	fun ReadCoord(var self, le: Bool) -> Coord ! GeoError {
+		let x = try self.ReadF64(le)
+		let y = try self.ReadF64(le)
+		.Ok(Coord.New(x, y))
+	}
+
+	fun ReadCoordSeq(var self, le: Bool) -> List[Coord] ! GeoError {
+		let countU32 = try self.ReadU32(le)
+		let count = countU32 as I64
+		// Fail-closed allocation guard: every coordinate consumes exactly 16 bytes.
+		if count < 0 || count > self.Remaining() / 16 {
+			return .Err(GeoError.At(.BufferTooShort, self.pos, "WKB coordinate count exceeds remaining buffer bytes"))
+		}
+		var coords = List[Coord].WithCapacity(count)
+		var i: I64 = 0
+		for i < count {
+			coords.Push(try self.ReadCoord(le))
+			i += 1
+		}
+		.Ok(coords)
+	}
+
+	fun ReadGeometry(var self) -> Geometry ! GeoError {
+		if self.depth >= MAX_WKB_DEPTH {
+			return .Err(GeoError.At(.DepthExceeded, self.pos, "WKB nesting depth limit exceeded"))
+		}
+		self.depth += 1
+		let res = self.ReadGeometryInner()
+		self.depth -= 1
+		res
+	}
+
+	fun ReadGeometryInner(var self) -> Geometry ! GeoError {
+		let orderOffset = self.pos
+		let orderByte = try self.ReadU8()
+		let le = if orderByte == WKB_LITTLE_ENDIAN {
+			true
+		} else if orderByte == WKB_BIG_ENDIAN {
+			false
+		} else {
+			return .Err(GeoError.At(.InvalidWkb, orderOffset, "invalid WKB byte order tag (expected 0 or 1)"))
+		}
+
+		let typeOffset = self.pos
+		let gtype = try self.ReadU32(le)
+
+		if gtype == WKB_POINT {
+			let c = try self.ReadCoord(le)
+			return .Ok(.Point(Point.FromCoord(c)))
+		}
+		if gtype == WKB_LINESTRING {
+			let coords = try self.ReadCoordSeq(le)
+			return .Ok(.LineString(LineString.New(coords)))
+		}
+		if gtype == WKB_POLYGON {
+			let numRingsU32 = try self.ReadU32(le)
+			let numRings = numRingsU32 as I64
+			// Each ring header consumes at least 4 bytes.
+			if numRings < 0 || numRings > self.Remaining() / 4 {
+				return .Err(GeoError.At(.BufferTooShort, self.pos, "WKB ring count exceeds remaining buffer bytes"))
+			}
+			if numRings == 0 {
+				return .Ok(.Polygon(Polygon.Empty()))
+			}
+			let ext = try self.ReadCoordSeq(le)
+			if ext.Len() < 4 || ext[0] != ext[ext.Len() - 1] {
+				return .Err(GeoError.At(
+					.InvalidGeometry,
+					self.pos,
+					"WKB polygon exterior ring must be closed with at least 4 points",
+				))
+			}
+			var holes = List[List[Coord]].WithCapacity(numRings - 1)
+			var i: I64 = 1
+			for i < numRings {
+				let h = try self.ReadCoordSeq(le)
+				if h.Len() < 4 || h[0] != h[h.Len() - 1] {
+					return .Err(GeoError.At(
+						.InvalidGeometry,
+						self.pos,
+						"WKB polygon interior ring must be closed with at least 4 points",
+					))
+				}
+				holes.Push(h)
+				i += 1
+			}
+			return .Ok(.Polygon(Polygon.WithHoles(ext, holes)))
+		}
+		if gtype == WKB_MULTIPOINT {
+			let count = try self.ReadU32(le) as I64
+			// Each child WKB Point requires 1 + 4 + 16 = 21 bytes.
+			if count < 0 || count > self.Remaining() / 21 {
+				return .Err(GeoError.At(.BufferTooShort, self.pos, "WKB MultiPoint count exceeds remaining buffer bytes"))
+			}
+			var pts = List[Point].WithCapacity(count)
+			var i: I64 = 0
+			for i < count {
+				let childOff = self.pos
+				let child = try self.ReadGeometry()
+				match child {
+					.Point(p) => pts.Push(p)
+					_ => return .Err(GeoError.At(.InvalidWkb, childOff, "MultiPoint element must be a WKB Point"))
+				}
+				i += 1
+			}
+			return .Ok(.MultiPoint(MultiPoint.New(pts)))
+		}
+		if gtype == WKB_MULTILINESTRING {
+			let count = try self.ReadU32(le) as I64
+			// Each child WKB LineString requires at least 1 + 4 + 4 = 9 bytes.
+			if count < 0 || count > self.Remaining() / 9 {
+				return .Err(GeoError.At(.BufferTooShort, self.pos, "WKB MultiLineString count exceeds remaining buffer bytes"))
+			}
+			var lines = List[LineString].WithCapacity(count)
+			var i: I64 = 0
+			for i < count {
+				let childOff = self.pos
+				let child = try self.ReadGeometry()
+				match child {
+					.LineString(ls) => lines.Push(ls)
+					_ => return .Err(GeoError.At(.InvalidWkb, childOff, "MultiLineString element must be a WKB LineString"))
+				}
+				i += 1
+			}
+			return .Ok(.MultiLineString(MultiLineString.New(lines)))
+		}
+		if gtype == WKB_MULTIPOLYGON {
+			let count = try self.ReadU32(le) as I64
+			// Each child WKB Polygon requires at least 1 + 4 + 4 = 9 bytes.
+			if count < 0 || count > self.Remaining() / 9 {
+				return .Err(GeoError.At(.BufferTooShort, self.pos, "WKB MultiPolygon count exceeds remaining buffer bytes"))
+			}
+			var polys = List[Polygon].WithCapacity(count)
+			var i: I64 = 0
+			for i < count {
+				let childOff = self.pos
+				let child = try self.ReadGeometry()
+				match child {
+					.Polygon(p) => polys.Push(p)
+					_ => return .Err(GeoError.At(.InvalidWkb, childOff, "MultiPolygon element must be a WKB Polygon"))
+				}
+				i += 1
+			}
+			return .Ok(.MultiPolygon(MultiPolygon.New(polys)))
+		}
+		if gtype == WKB_GEOMETRYCOLLECTION {
+			let count = try self.ReadU32(le) as I64
+			// Each child WKB geometry requires at least 5 bytes (order + type).
+			if count < 0 || count > self.Remaining() / 5 {
+				return .Err(GeoError.At(.BufferTooShort, self.pos, "WKB GeometryCollection count exceeds remaining buffer bytes"))
+			}
+			var items = List[Geometry].WithCapacity(count)
+			var i: I64 = 0
+			for i < count {
+				items.Push(try self.ReadGeometry())
+				i += 1
+			}
+			return .Ok(.GeometryCollection(items))
+		}
+
+		.Err(GeoError.At(.InvalidWkb, typeOffset, "unsupported or invalid WKB geometry type code"))
+	}
+}
+
+/// Parses an ISO/OGC 2D Well-Known Binary (WKB) byte slice into a `Geometry`.
+/// Rejects truncated buffers, oversized counts, unsupported type codes, excessive nesting,
+/// non-finite coordinates, and trailing bytes.
+pub fun ParseWkb(data: Slice[U8]) -> Geometry ! GeoError {
+	if data.Len() == 0 {
+		return .Err(GeoError.At(.BufferTooShort, 0, "empty WKB buffer"))
+	}
+	var reader = WkbReader{ data: data; pos: 0; depth: 0 }
+	let geom = try reader.ReadGeometry()
+	if reader.pos != data.Len() {
+		return .Err(GeoError.At(.TrailingData, reader.pos, "unexpected trailing bytes after WKB geometry"))
+	}
+	.Ok(geom)
+}
+
+fun HexNibble(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' {
+		(b - b'0') as I64
+	} else if b >= b'a' && b <= b'f' {
+		(b - b'a') as I64 + 10
+	} else if b >= b'A' && b <= b'F' {
+		(b - b'A') as I64 + 10
+	} else {
+		-1
+	}
+}
+
+/// Parses a hex-encoded WKB string into a `Geometry`.
+pub fun ParseWkbHex(hex: String) -> Geometry ! GeoError {
+	let n = hex.Len()
+	if n == 0 || (n & 1) != 0 {
+		return .Err(GeoError.New(.InvalidWkb, "WKB hex string must be non-empty with even length"))
+	}
+	var buf = List[U8].WithCapacity(n / 2)
+	var i: I64 = 0
+	for i < n {
+		let hi = HexNibble(hex.ByteAt(i))
+		let lo = HexNibble(hex.ByteAt(i + 1))
+		if hi < 0 || lo < 0 {
+			return .Err(GeoError.At(.InvalidWkb, i, "invalid hex character in WKB string"))
+		}
+		buf.Push(((hi << 4) | lo) as U8)
+		i += 2
+	}
+	ParseWkb(buf.AsSlice())
+}
+
+// --- Serialization ---
+
+fun PushU32(var out: List[U8], v: U32, le: Bool) {
+	if le {
+		out.Push((v & 0xFFu32) as U8)
+		out.Push(((v >> 8u32) & 0xFFu32) as U8)
+		out.Push(((v >> 16u32) & 0xFFu32) as U8)
+		out.Push(((v >> 24u32) & 0xFFu32) as U8)
+	} else {
+		out.Push(((v >> 24u32) & 0xFFu32) as U8)
+		out.Push(((v >> 16u32) & 0xFFu32) as U8)
+		out.Push(((v >> 8u32) & 0xFFu32) as U8)
+		out.Push((v & 0xFFu32) as U8)
+	}
+}
+
+fun PushU64(var out: List[U8], v: U64, le: Bool) {
+	if le {
+		out.Push((v & 0xFFu64) as U8)
+		out.Push(((v >> 8u64) & 0xFFu64) as U8)
+		out.Push(((v >> 16u64) & 0xFFu64) as U8)
+		out.Push(((v >> 24u64) & 0xFFu64) as U8)
+		out.Push(((v >> 32u64) & 0xFFu64) as U8)
+		out.Push(((v >> 40u64) & 0xFFu64) as U8)
+		out.Push(((v >> 48u64) & 0xFFu64) as U8)
+		out.Push(((v >> 56u64) & 0xFFu64) as U8)
+	} else {
+		out.Push(((v >> 56u64) & 0xFFu64) as U8)
+		out.Push(((v >> 48u64) & 0xFFu64) as U8)
+		out.Push(((v >> 40u64) & 0xFFu64) as U8)
+		out.Push(((v >> 32u64) & 0xFFu64) as U8)
+		out.Push(((v >> 24u64) & 0xFFu64) as U8)
+		out.Push(((v >> 16u64) & 0xFFu64) as U8)
+		out.Push(((v >> 8u64) & 0xFFu64) as U8)
+		out.Push((v & 0xFFu64) as U8)
+	}
+}
+
+fun PushF64(var out: List[U8], v: F64, le: Bool) {
+	let raw = unsafe mem.BitCast[U64, F64](v)
+	PushU64(var out, raw, le)
+}
+
+fun PushCoord(var out: List[U8], c: Coord, le: Bool) {
+	PushF64(var out, c.x, le)
+	PushF64(var out, c.y, le)
+}
+
+fun PushCoordSeq(var out: List[U8], coords: Slice[Coord], le: Bool) {
+	PushU32(var out, coords.Len() as U32, le)
+	var i: I64 = 0
+	for i < coords.Len() {
+		PushCoord(var out, coords[i], le)
+		i += 1
+	}
+}
+
+fun WriteWkbInto(var out: List[U8], geom: Geometry, le: Bool) {
+	out.Push(if le {
+		WKB_LITTLE_ENDIAN
+	} else {
+		WKB_BIG_ENDIAN
+	})
+	match geom {
+		.Point(p) => {
+			PushU32(var out, WKB_POINT, le)
+			PushCoord(var out, p.coord, le)
+		}
+		.LineString(ls) => {
+			PushU32(var out, WKB_LINESTRING, le)
+			PushCoordSeq(var out, ls.coords.AsSlice(), le)
+		}
+		.Polygon(p) => {
+			PushU32(var out, WKB_POLYGON, le)
+			if p.IsEmpty() {
+				PushU32(var out, 0u32, le)
+			} else {
+				PushU32(var out, (1 + p.holes.Len()) as U32, le)
+				PushCoordSeq(var out, p.exterior.AsSlice(), le)
+				var i: I64 = 0
+				for i < p.holes.Len() {
+					PushCoordSeq(var out, p.holes[i].AsSlice(), le)
+					i += 1
+				}
+			}
+		}
+		.MultiPoint(mp) => {
+			PushU32(var out, WKB_MULTIPOINT, le)
+			PushU32(var out, mp.points.Len() as U32, le)
+			var i: I64 = 0
+			for i < mp.points.Len() {
+				WriteWkbInto(var out, .Point(mp.points[i]), le)
+				i += 1
+			}
+		}
+		.MultiLineString(mls) => {
+			PushU32(var out, WKB_MULTILINESTRING, le)
+			PushU32(var out, mls.lines.Len() as U32, le)
+			var i: I64 = 0
+			for i < mls.lines.Len() {
+				WriteWkbInto(var out, .LineString(mls.lines[i]), le)
+				i += 1
+			}
+		}
+		.MultiPolygon(mp) => {
+			PushU32(var out, WKB_MULTIPOLYGON, le)
+			PushU32(var out, mp.polygons.Len() as U32, le)
+			var i: I64 = 0
+			for i < mp.polygons.Len() {
+				WriteWkbInto(var out, .Polygon(mp.polygons[i]), le)
+				i += 1
+			}
+		}
+		.GeometryCollection(items) => {
+			PushU32(var out, WKB_GEOMETRYCOLLECTION, le)
+			PushU32(var out, items.Len() as U32, le)
+			var i: I64 = 0
+			for i < items.Len() {
+				WriteWkbInto(var out, items[i], le)
+				i += 1
+			}
+		}
+	}
+}
+
+/// Serializes a `Geometry` into ISO/OGC 2D WKB bytes using `order`.
+pub fun ToWkb(geom: Geometry, order: ByteOrder) -> List[U8] {
+	var out = List[U8].WithCapacity(64)
+	let le = match order {
+		.LittleEndian => true
+		.BigEndian => false
+	}
+	WriteWkbInto(var out, geom, le)
+	out
+}
+
+/// Serializes a `Geometry` into little-endian (NDR) WKB bytes.
+pub fun ToWkbLE(geom: Geometry) -> List[U8] {
+	ToWkb(geom, .LittleEndian)
+}
+
+/// Serializes a `Geometry` into big-endian (XDR) WKB bytes.
+pub fun ToWkbBE(geom: Geometry) -> List[U8] {
+	ToWkb(geom, .BigEndian)
+}
+
+/// Serializes a `Geometry` into an uppercase hex WKB string using `order`.
+pub fun ToWkbHex(geom: Geometry, order: ByteOrder) -> String {
+	let hexDigits = "0123456789ABCDEF"
+	let bytes = ToWkb(geom, order)
+	let sb = StringBuilder.WithCapacity(bytes.Len() * 2)
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let b = bytes[i] as I64
+		sb.AppendByte(hexDigits.ByteAt((b >> 4) & 0xF))
+		sb.AppendByte(hexDigits.ByteAt(b & 0xF))
+		i += 1
+	}
+	sb.Build()
+}

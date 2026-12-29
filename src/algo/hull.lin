@@ -1,0 +1,190 @@
+//! Andrew's monotone chain 2D convex hull and iterative Douglas-Peucker polyline simplification.
+
+import core.sort
+import geo.geom { Coord; LineString; Polygon }
+
+fun CompareCoordsLex(a: Coord, b: Coord) -> Ordering {
+	if a.x < b.x {
+		.Less
+	} else if a.x > b.x {
+		.Greater
+	} else if a.y < b.y {
+		.Less
+	} else if a.y > b.y {
+		.Greater
+	} else {
+		.Equal
+	}
+}
+
+/// Computes the 2D convex hull of `coords` in counter-clockwise order using Andrew's monotone chain
+/// with exact `Orient2D` predicates.
+///
+/// The returned list contains distinct extreme vertices (not closed: first != last for `len >= 2`).
+/// Collinear interior points are omitted.
+pub fun ConvexHull(coords: Slice[Coord]) -> List[Coord] {
+	let n = coords.Len()
+	if n == 0 {
+		return []
+	}
+	var pts = List[Coord].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		pts.Push(coords[i])
+		i += 1
+	}
+	sort.SortBy[List[Coord], Coord](var pts, CompareCoordsLex)
+
+	// Deduplicate sorted points
+	var unique = List[Coord].WithCapacity(n)
+	unique.Push(pts[0])
+	i = 1
+	for i < n {
+		if pts[i] != pts[i - 1] {
+			unique.Push(pts[i])
+		}
+		i += 1
+	}
+
+	let uLen = unique.Len()
+	if uLen <= 2 {
+		return unique
+	}
+
+	var lower = List[Coord].WithCapacity(uLen)
+	i = 0
+	for i < uLen {
+		let p = unique[i]
+		for lower.Len() >= 2 {
+			let m = lower.Len()
+			if Orient2D(lower[m - 2], lower[m - 1], p) <= 0.0 {
+				_ = lower.Pop()
+			} else {
+				break
+			}
+		}
+		lower.Push(p)
+		i += 1
+	}
+
+	var upper = List[Coord].WithCapacity(uLen)
+	i = uLen - 1
+	for i >= 0 {
+		let p = unique[i]
+		for upper.Len() >= 2 {
+			let m = upper.Len()
+			if Orient2D(upper[m - 2], upper[m - 1], p) <= 0.0 {
+				_ = upper.Pop()
+			} else {
+				break
+			}
+		}
+		upper.Push(p)
+		i -= 1
+	}
+
+	// Concatenate lower (excluding last) + upper (excluding last)
+	var hull = List[Coord].WithCapacity(lower.Len() + upper.Len())
+	i = 0
+	for i < lower.Len() - 1 {
+		hull.Push(lower[i])
+		i += 1
+	}
+	i = 0
+	for i < upper.Len() - 1 {
+		hull.Push(upper[i])
+		i += 1
+	}
+	hull
+}
+
+/// Computes the 2D convex hull as a closed `Polygon` (or an empty `Polygon` if fewer than 3 non-collinear points).
+pub fun ConvexHullPolygon(coords: Slice[Coord]) -> Polygon {
+	let hull = ConvexHull(coords)
+	if hull.Len() < 3 {
+		return Polygon.Empty()
+	}
+	var ring = List[Coord].WithCapacity(hull.Len() + 1)
+	var i: I64 = 0
+	for i < hull.Len() {
+		ring.Push(hull[i])
+		i += 1
+	}
+	ring.Push(hull[0])
+	Polygon.New(ring)
+}
+
+/// Simplifies a polyline using the iterative Ramer-Douglas-Peucker algorithm with Euclidean `tolerance`.
+///
+/// Preserves the first and last vertices. Non-positive tolerance returns an exact copy.
+pub fun SimplifyDouglasPeucker(coords: Slice[Coord], tolerance: F64) -> List[Coord] {
+	let n = coords.Len()
+	if n <= 2 || tolerance <= 0.0 {
+		var copy = List[Coord].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			copy.Push(coords[i])
+			i += 1
+		}
+		return copy
+	}
+
+	let tolSq = tolerance * tolerance
+	var keep = List[Bool].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		keep.Push(false)
+		i += 1
+	}
+	keep.Set(0, true)
+	keep.Set(n - 1, true)
+
+	// Explicit stack of (start, end) index ranges to avoid deep recursion.
+	var stackStart = List[I64].WithCapacity(64)
+	var stackEnd = List[I64].WithCapacity(64)
+	stackStart.Push(0)
+	stackEnd.Push(n - 1)
+
+	for stackStart.Len() > 0 {
+		let start = stackStart.Pop() ?? 0
+		let end = stackEnd.Pop() ?? 0
+		if end - start <= 1 {
+			continue
+		}
+		let a = coords[start]
+		let b = coords[end]
+		var maxDistSq = -1.0
+		var maxIdx: I64 = -1
+		var k = start + 1
+		for k < end {
+			let dSq = PointToSegmentDistSq(coords[k], a, b)
+			if dSq > maxDistSq {
+				maxDistSq = dSq
+				maxIdx = k
+			}
+			k += 1
+		}
+		if maxDistSq > tolSq && maxIdx > start && maxIdx < end {
+			keep.Set(maxIdx, true)
+			stackStart.Push(start)
+			stackEnd.Push(maxIdx)
+			stackStart.Push(maxIdx)
+			stackEnd.Push(end)
+		}
+	}
+
+	var out = List[Coord].WithCapacity(n)
+	i = 0
+	for i < n {
+		if keep[i] {
+			out.Push(coords[i])
+		}
+		i += 1
+	}
+	out
+}
+
+/// Simplifies a `LineString` using Douglas-Peucker with Euclidean `tolerance`.
+pub fun SimplifyLineString(line: LineString, tolerance: F64) -> LineString {
+	LineString.New(SimplifyDouglasPeucker(line.coords.AsSlice(), tolerance))
+}

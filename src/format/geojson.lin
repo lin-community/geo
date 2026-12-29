@@ -1,0 +1,514 @@
+//! Strict RFC 7946 GeoJSON parser and serializer built on `std.json`.
+
+import core.math
+import std.json
+import geo.geom {
+	BBox
+	Coord
+	Feature
+	FeatureCollection
+	GeoError
+	GeoErrorKind
+	Geometry
+	LineString
+	MultiLineString
+	MultiPoint
+	MultiPolygon
+	Point
+	Polygon
+}
+
+const MAX_GEOJSON_DEPTH: I64 = 64
+
+/// Top-level RFC 7946 GeoJSON document union.
+pub enum GeoJsonObject {
+	Geometry(Geometry)
+	Feature(Feature)
+	FeatureCollection(FeatureCollection)
+}
+
+fun JsonToNumber(v: json.Value) -> F64 ! GeoError {
+	match v {
+		.Float(f) => {
+			if !math.IsFinite(f) {
+				return .Err(GeoError.New(.InvalidCoordinate, "non-finite GeoJSON coordinate"))
+			}
+			.Ok(f)
+		}
+		.Int(i) => .Ok(i as F64)
+		_ => .Err(GeoError.New(.InvalidGeoJson, "expected numeric value in GeoJSON coordinates"))
+	}
+}
+
+fun ParsePosition(v: json.Value) -> Coord ! GeoError {
+	let arr = match v.AsArr() {
+		.Some(a) => a
+		.None => return .Err(GeoError.New(.InvalidGeoJson, "GeoJSON position must be a JSON array"))
+	}
+	if arr.Len() < 2 {
+		return .Err(GeoError.New(.InvalidCoordinate, "GeoJSON position requires at least 2 numbers"))
+	}
+	let x = try JsonToNumber(arr[0])
+	let y = try JsonToNumber(arr[1])
+	// Validate optional Z/M coordinate elements are finite numbers if present.
+	var i: I64 = 2
+	for i < arr.Len() {
+		_ = try JsonToNumber(arr[i])
+		i += 1
+	}
+	.Ok(Coord.New(x, y))
+}
+
+fun ParsePositionList(v: json.Value) -> List[Coord] ! GeoError {
+	let arr = match v.AsArr() {
+		.Some(a) => a
+		.None => return .Err(GeoError.New(.InvalidGeoJson, "expected coordinate array"))
+	}
+	var out = List[Coord].WithCapacity(arr.Len())
+	var i: I64 = 0
+	for i < arr.Len() {
+		out.Push(try ParsePosition(arr[i]))
+		i += 1
+	}
+	.Ok(out)
+}
+
+fun ParsePolygonCoords(v: json.Value) -> Polygon ! GeoError {
+	let rings = match v.AsArr() {
+		.Some(a) => a
+		.None => return .Err(GeoError.New(.InvalidGeoJson, "Polygon coordinates must be an array of linear rings"))
+	}
+	if rings.Len() == 0 {
+		return .Ok(Polygon.Empty())
+	}
+	let ext = try ParsePositionList(rings[0])
+	if ext.Len() < 4 || ext[0] != ext[ext.Len() - 1] {
+		return .Err(GeoError.New(.InvalidGeometry, "GeoJSON linear ring must be closed with at least 4 positions"))
+	}
+	var holes = List[List[Coord]].WithCapacity(rings.Len() - 1)
+	var i: I64 = 1
+	for i < rings.Len() {
+		let h = try ParsePositionList(rings[i])
+		if h.Len() < 4 || h[0] != h[h.Len() - 1] {
+			return .Err(GeoError.New(.InvalidGeometry, "GeoJSON hole ring must be closed with at least 4 positions"))
+		}
+		holes.Push(h)
+		i += 1
+	}
+	.Ok(Polygon.WithHoles(ext, holes))
+}
+
+fun ParseOptionalBBox(obj: Map[String, json.Value]) -> ?BBox ! GeoError {
+	match obj.Get("bbox") {
+		.None => .Ok(.None)
+		.Some(v) => {
+			if v.IsNull() {
+				return .Ok(.None)
+			}
+			let arr = match v.AsArr() {
+				.Some(a) => a
+				.None => return .Err(GeoError.New(.InvalidGeoJson, "GeoJSON bbox must be an array"))
+			}
+			if arr.Len() == 4 {
+				let minX = try JsonToNumber(arr[0])
+				let minY = try JsonToNumber(arr[1])
+				let maxX = try JsonToNumber(arr[2])
+				let maxY = try JsonToNumber(arr[3])
+				return .Ok(.Some(BBox.New(minX, minY, maxX, maxY)))
+			}
+			if arr.Len() == 6 {
+				let minX = try JsonToNumber(arr[0])
+				let minY = try JsonToNumber(arr[1])
+				_ = try JsonToNumber(arr[2])
+				let maxX = try JsonToNumber(arr[3])
+				let maxY = try JsonToNumber(arr[4])
+				_ = try JsonToNumber(arr[5])
+				return .Ok(.Some(BBox.New(minX, minY, maxX, maxY)))
+			}
+			.Err(GeoError.New(.InvalidGeoJson, "GeoJSON bbox must have 4 or 6 numbers"))
+		}
+	}
+}
+
+fun ParseGeometryValue(v: json.Value, depth: I64) -> Geometry ! GeoError {
+	if depth >= MAX_GEOJSON_DEPTH {
+		return .Err(GeoError.New(.DepthExceeded, "GeoJSON geometry nesting depth limit exceeded"))
+	}
+	let obj = match v.AsObj() {
+		.Some(m) => m
+		.None => return .Err(GeoError.New(.InvalidGeoJson, "GeoJSON geometry must be a JSON object"))
+	}
+	let typeName = match obj.Get("type") {
+		.Some(tv) => {
+			match tv.AsStr() {
+				.Some(s) => s
+				.None => return .Err(GeoError.New(.InvalidGeoJson, "GeoJSON type must be a string"))
+			}
+		}
+		.None => return .Err(GeoError.New(.InvalidGeoJson, "missing 'type' member in GeoJSON geometry"))
+	}
+
+	if typeName == "GeometryCollection" {
+		let geomsVal = match obj.Get("geometries") {
+			.Some(gv) => gv
+			.None => return .Err(GeoError.New(.InvalidGeoJson, "GeometryCollection missing 'geometries' member"))
+		}
+		let arr = match geomsVal.AsArr() {
+			.Some(a) => a
+			.None => return .Err(GeoError.New(.InvalidGeoJson, "GeometryCollection 'geometries' must be an array"))
+		}
+		var items = List[Geometry].WithCapacity(arr.Len())
+		var i: I64 = 0
+		for i < arr.Len() {
+			items.Push(try ParseGeometryValue(arr[i], depth + 1))
+			i += 1
+		}
+		return .Ok(.GeometryCollection(items))
+	}
+
+	let coordsVal = match obj.Get("coordinates") {
+		.Some(cv) => cv
+		.None => return .Err(GeoError.New(.InvalidGeoJson, "GeoJSON geometry missing 'coordinates' member"))
+	}
+
+	if typeName == "Point" {
+		let c = try ParsePosition(coordsVal)
+		return .Ok(.Point(Point.FromCoord(c)))
+	}
+	if typeName == "LineString" {
+		let coords = try ParsePositionList(coordsVal)
+		return .Ok(.LineString(LineString.New(coords)))
+	}
+	if typeName == "Polygon" {
+		let poly = try ParsePolygonCoords(coordsVal)
+		return .Ok(.Polygon(poly))
+	}
+	if typeName == "MultiPoint" {
+		let coords = try ParsePositionList(coordsVal)
+		var pts = List[Point].WithCapacity(coords.Len())
+		var i: I64 = 0
+		for i < coords.Len() {
+			pts.Push(Point.FromCoord(coords[i]))
+			i += 1
+		}
+		return .Ok(.MultiPoint(MultiPoint.New(pts)))
+	}
+	if typeName == "MultiLineString" {
+		let arr = match coordsVal.AsArr() {
+			.Some(a) => a
+			.None => return .Err(GeoError.New(.InvalidGeoJson, "MultiLineString coordinates must be an array"))
+		}
+		var lines = List[LineString].WithCapacity(arr.Len())
+		var i: I64 = 0
+		for i < arr.Len() {
+			lines.Push(LineString.New(try ParsePositionList(arr[i])))
+			i += 1
+		}
+		return .Ok(.MultiLineString(MultiLineString.New(lines)))
+	}
+	if typeName == "MultiPolygon" {
+		let arr = match coordsVal.AsArr() {
+			.Some(a) => a
+			.None => return .Err(GeoError.New(.InvalidGeoJson, "MultiPolygon coordinates must be an array"))
+		}
+		var polys = List[Polygon].WithCapacity(arr.Len())
+		var i: I64 = 0
+		for i < arr.Len() {
+			polys.Push(try ParsePolygonCoords(arr[i]))
+			i += 1
+		}
+		return .Ok(.MultiPolygon(MultiPolygon.New(polys)))
+	}
+
+	.Err(GeoError.New(.InvalidGeoJson, "unknown GeoJSON geometry type"))
+}
+
+fun ParseFeatureValue(v: json.Value) -> Feature ! GeoError {
+	let obj = match v.AsObj() {
+		.Some(m) => m
+		.None => return .Err(GeoError.New(.InvalidGeoJson, "GeoJSON Feature must be a JSON object"))
+	}
+	let typeName = match obj.Get("type") {
+		.Some(tv) => tv.AsStr() ?? ""
+		.None => ""
+	}
+	if typeName != "Feature" {
+		return .Err(GeoError.New(.InvalidGeoJson, "expected GeoJSON type 'Feature'"))
+	}
+
+	let idOpt: ?String = match obj.Get("id") {
+		.None => .None
+		.Some(iv) => {
+			match iv {
+				.Null => .None
+				.Str(s) => .Some(s)
+				.Int(i) => .Some(i.ToString())
+				.Float(f) => .Some(f.ToString())
+				_ => return .Err(GeoError.New(.InvalidGeoJson, "Feature 'id' must be a string or number"))
+			}
+		}
+	}
+
+	let geomOpt: ?Geometry = match obj.Get("geometry") {
+		.None => return .Err(GeoError.New(.InvalidGeoJson, "Feature missing 'geometry' member"))
+		.Some(gv) => {
+			if gv.IsNull() {
+				.None
+			} else {
+				.Some(try ParseGeometryValue(gv, 0))
+			}
+		}
+	}
+
+	let props: Map[String, json.Value] = match obj.Get("properties") {
+		.None => return .Err(GeoError.New(.InvalidGeoJson, "Feature missing 'properties' member"))
+		.Some(pv) => {
+			if pv.IsNull() {
+				Map[String, json.Value].New()
+			} else {
+				match pv.AsObj() {
+					.Some(m) => m
+					.None => return .Err(GeoError.New(.InvalidGeoJson, "Feature 'properties' must be null or object"))
+				}
+			}
+		}
+	}
+
+	let bboxOpt = try ParseOptionalBBox(obj)
+	.Ok(Feature{
+		id: idOpt
+		geometry: geomOpt
+		properties: props
+		bbox: bboxOpt
+	})
+}
+
+fun ParseFeatureCollectionValue(v: json.Value) -> FeatureCollection ! GeoError {
+	let obj = match v.AsObj() {
+		.Some(m) => m
+		.None => return .Err(GeoError.New(.InvalidGeoJson, "GeoJSON FeatureCollection must be a JSON object"))
+	}
+	let typeName = match obj.Get("type") {
+		.Some(tv) => tv.AsStr() ?? ""
+		.None => ""
+	}
+	if typeName != "FeatureCollection" {
+		return .Err(GeoError.New(.InvalidGeoJson, "expected GeoJSON type 'FeatureCollection'"))
+	}
+	let featsVal = match obj.Get("features") {
+		.Some(fv) => fv
+		.None => return .Err(GeoError.New(.InvalidGeoJson, "FeatureCollection missing 'features' member"))
+	}
+	let arr = match featsVal.AsArr() {
+		.Some(a) => a
+		.None => return .Err(GeoError.New(.InvalidGeoJson, "FeatureCollection 'features' must be an array"))
+	}
+	var feats = List[Feature].WithCapacity(arr.Len())
+	var i: I64 = 0
+	for i < arr.Len() {
+		feats.Push(try ParseFeatureValue(arr[i]))
+		i += 1
+	}
+	let bboxOpt = try ParseOptionalBBox(obj)
+	.Ok(FeatureCollection{ features: feats; bbox: bboxOpt })
+}
+
+fun ParseJsonRoot(src: String) -> json.Value ! GeoError {
+	match json.Parse(src) {
+		.Ok(v) => .Ok(v)
+		.Err(e) => {
+			let kind = match e.kind {
+				.MaxDepthExceeded => GeoErrorKind.DepthExceeded
+				_ => GeoErrorKind.InvalidGeoJson
+			}
+			.Err(GeoError.At(kind, e.offset, e.message))
+		}
+	}
+}
+
+/// Parses any RFC 7946 GeoJSON object (`Geometry`, `Feature`, or `FeatureCollection`).
+pub fun ParseGeoJson(src: String) -> GeoJsonObject ! GeoError {
+	let root = try ParseJsonRoot(src)
+	let obj = match root.AsObj() {
+		.Some(m) => m
+		.None => return .Err(GeoError.New(.InvalidGeoJson, "GeoJSON root must be a JSON object"))
+	}
+	let typeName = match obj.Get("type") {
+		.Some(tv) => tv.AsStr() ?? ""
+		.None => return .Err(GeoError.New(.InvalidGeoJson, "GeoJSON object missing 'type' member"))
+	}
+	if typeName == "Feature" {
+		return .Ok(.Feature(try ParseFeatureValue(root)))
+	}
+	if typeName == "FeatureCollection" {
+		return .Ok(.FeatureCollection(try ParseFeatureCollectionValue(root)))
+	}
+	.Ok(.Geometry(try ParseGeometryValue(root, 0)))
+}
+
+/// Parses an RFC 7946 GeoJSON Geometry string.
+pub fun ParseGeoJsonGeometry(src: String) -> Geometry ! GeoError {
+	let root = try ParseJsonRoot(src)
+	ParseGeometryValue(root, 0)
+}
+
+/// Parses an RFC 7946 GeoJSON Feature string.
+pub fun ParseGeoJsonFeature(src: String) -> Feature ! GeoError {
+	let root = try ParseJsonRoot(src)
+	ParseFeatureValue(root)
+}
+
+/// Parses an RFC 7946 GeoJSON FeatureCollection string.
+pub fun ParseGeoJsonFeatureCollection(src: String) -> FeatureCollection ! GeoError {
+	let root = try ParseJsonRoot(src)
+	ParseFeatureCollectionValue(root)
+}
+
+// --- Serialization ---
+
+fun CoordToJsonValue(c: Coord) -> json.Value {
+	var arr = List[json.Value].WithCapacity(2)
+	arr.Push(.Float(c.x))
+	arr.Push(.Float(c.y))
+	.Arr(arr)
+}
+
+fun CoordListToJsonValue(coords: Slice[Coord]) -> json.Value {
+	var arr = List[json.Value].WithCapacity(coords.Len())
+	var i: I64 = 0
+	for i < coords.Len() {
+		arr.Push(CoordToJsonValue(coords[i]))
+		i += 1
+	}
+	.Arr(arr)
+}
+
+fun PolygonCoordsToJsonValue(poly: Polygon) -> json.Value {
+	if poly.IsEmpty() {
+		return .Arr([])
+	}
+	var rings = List[json.Value].WithCapacity(1 + poly.holes.Len())
+	rings.Push(CoordListToJsonValue(poly.exterior.AsSlice()))
+	var i: I64 = 0
+	for i < poly.holes.Len() {
+		rings.Push(CoordListToJsonValue(poly.holes[i].AsSlice()))
+		i += 1
+	}
+	.Arr(rings)
+}
+
+fun BBoxToJsonValue(b: BBox) -> json.Value {
+	var arr = List[json.Value].WithCapacity(4)
+	arr.Push(.Float(b.minX))
+	arr.Push(.Float(b.minY))
+	arr.Push(.Float(b.maxX))
+	arr.Push(.Float(b.maxY))
+	.Arr(arr)
+}
+
+/// Converts a `Geometry` into a `std.json.Value` adhering to RFC 7946.
+pub fun GeometryToJsonValue(geom: Geometry) -> json.Value {
+	var obj = Map[String, json.Value].New()
+	obj.Set("type", .Str(geom.TypeName()))
+	match geom {
+		.Point(p) => {
+			obj.Set("coordinates", CoordToJsonValue(p.coord))
+		}
+		.LineString(ls) => {
+			obj.Set("coordinates", CoordListToJsonValue(ls.coords.AsSlice()))
+		}
+		.Polygon(p) => {
+			obj.Set("coordinates", PolygonCoordsToJsonValue(p))
+		}
+		.MultiPoint(mp) => {
+			var arr = List[json.Value].WithCapacity(mp.points.Len())
+			var i: I64 = 0
+			for i < mp.points.Len() {
+				arr.Push(CoordToJsonValue(mp.points[i].coord))
+				i += 1
+			}
+			obj.Set("coordinates", .Arr(arr))
+		}
+		.MultiLineString(mls) => {
+			var arr = List[json.Value].WithCapacity(mls.lines.Len())
+			var i: I64 = 0
+			for i < mls.lines.Len() {
+				arr.Push(CoordListToJsonValue(mls.lines[i].coords.AsSlice()))
+				i += 1
+			}
+			obj.Set("coordinates", .Arr(arr))
+		}
+		.MultiPolygon(mp) => {
+			var arr = List[json.Value].WithCapacity(mp.polygons.Len())
+			var i: I64 = 0
+			for i < mp.polygons.Len() {
+				arr.Push(PolygonCoordsToJsonValue(mp.polygons[i]))
+				i += 1
+			}
+			obj.Set("coordinates", .Arr(arr))
+		}
+		.GeometryCollection(items) => {
+			var arr = List[json.Value].WithCapacity(items.Len())
+			var i: I64 = 0
+			for i < items.Len() {
+				arr.Push(GeometryToJsonValue(items[i]))
+				i += 1
+			}
+			obj.Set("geometries", .Arr(arr))
+		}
+	}
+	.Obj(obj)
+}
+
+/// Serializes a `Geometry` into compact RFC 7946 GeoJSON text.
+pub fun GeometryToGeoJson(geom: Geometry) -> String {
+	GeometryToJsonValue(geom).Stringify()
+}
+
+/// Converts a `Feature` into a `std.json.Value` adhering to RFC 7946.
+pub fun FeatureToJsonValue(feat: Feature) -> json.Value {
+	var obj = Map[String, json.Value].New()
+	obj.Set("type", .Str("Feature"))
+	match feat.id {
+		.Some(id) => obj.Set("id", .Str(id))
+		.None => {}
+	}
+	match feat.bbox {
+		.Some(b) => obj.Set("bbox", BBoxToJsonValue(b))
+		.None => {}
+	}
+	match feat.geometry {
+		.Some(g) => obj.Set("geometry", GeometryToJsonValue(g))
+		.None => obj.Set("geometry", .Null)
+	}
+	obj.Set("properties", .Obj(feat.properties))
+	.Obj(obj)
+}
+
+/// Serializes a `Feature` into compact RFC 7946 GeoJSON text.
+pub fun FeatureToGeoJson(feat: Feature) -> String {
+	FeatureToJsonValue(feat).Stringify()
+}
+
+/// Converts a `FeatureCollection` into a `std.json.Value` adhering to RFC 7946.
+pub fun FeatureCollectionToJsonValue(fc: FeatureCollection) -> json.Value {
+	var obj = Map[String, json.Value].New()
+	obj.Set("type", .Str("FeatureCollection"))
+	match fc.bbox {
+		.Some(b) => obj.Set("bbox", BBoxToJsonValue(b))
+		.None => {}
+	}
+	var arr = List[json.Value].WithCapacity(fc.features.Len())
+	var i: I64 = 0
+	for i < fc.features.Len() {
+		arr.Push(FeatureToJsonValue(fc.features[i]))
+		i += 1
+	}
+	obj.Set("features", .Arr(arr))
+	.Obj(obj)
+}
+
+/// Serializes a `FeatureCollection` into compact RFC 7946 GeoJSON text.
+pub fun FeatureCollectionToGeoJson(fc: FeatureCollection) -> String {
+	FeatureCollectionToJsonValue(fc).Stringify()
+}
