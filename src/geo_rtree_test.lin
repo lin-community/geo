@@ -392,3 +392,62 @@ fun TestRTreeConcurrentQueriesAndWkbRace(t: ^testing.Test) {
 	t.Equal(h0.Join(), 40)
 	t.Equal(h1.Join(), 40)
 }
+
+@Test
+fun TestRTreeLargeKHeapOverflowAndHybridRadius(t: ^testing.Test) {
+	var seed: U64 = 0x13579BDF2468ACE0u64
+	let count: I64 = 200
+	let entries = List[RTreeEntry[I64]].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		let lon = NextRandF64(var seed) * 180.0 - 90.0
+		let lat = NextRandF64(var seed) * 100.0 - 50.0
+		entries.Push(RTreeEntry[I64].FromPoint(Coord.FromLonLat(lon, lat), i))
+		i += 1
+	}
+
+	// Hybrid tree: bulk-load 150, then dynamically insert 50 to force packed->dynamic splits
+	var tree = RTree[I64].BulkLoadWithMaxEntries(entries[0..150], 6)
+	i = 150
+	for i < count {
+		tree.Insert(entries[i].bbox, entries[i].item)
+		i += 1
+	}
+	t.Equal(tree.Len(), count)
+
+	// k = 80 exceeds inline MinHeap(64) and TopKBound(32) limits
+	let target = Coord.FromLonLat(5.0, 10.0)
+	var allEuc = List[F64].WithCapacity(count)
+	var allGeo = List[F64].WithCapacity(count)
+	i = 0
+	for i < count {
+		allEuc.Push(entries[i].bbox.MinDistSq(target))
+		allGeo.Push(HaversineDistance(target, entries[i].bbox.Center()))
+		i += 1
+	}
+	SortF64(var allEuc)
+	SortF64(var allGeo)
+
+	let knnEuc = tree.NearestK(target, 80)
+	let knnGeo = tree.NearestKGeodesic(target, 80)
+	t.Equal(knnEuc.Len(), 80)
+	t.Equal(knnGeo.Len(), 80)
+	var j: I64 = 0
+	for j < 80 {
+		t.Assert(math.Abs(knnEuc[j].distSq - allEuc[j]) < 1e-9)
+		t.Assert(math.Abs(knnGeo[j].dist - allGeo[j]) < 1e-4)
+		j += 1
+	}
+
+	// Hybrid tree radius queries
+	let radHits = tree.WithinRadiusGeodesic(target, 3000000.0)
+	var expRad: I64 = 0
+	i = 0
+	for i < count {
+		if allGeo[i] <= 3000000.0 {
+			expRad += 1
+		}
+		i += 1
+	}
+	t.Equal(radHits.Len(), expRad)
+}

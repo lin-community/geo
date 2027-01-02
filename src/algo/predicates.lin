@@ -162,33 +162,66 @@ fun ScalePairInto(p: PairF64, b: F64, var out: ExpBuf) {
 
 @NoGC
 fun AddScaledPair(var acc: ExpBuf, p: PairF64, b: F64) {
-	var tmp = ExpBuf.New()
-	ScalePairInto(p, b, var tmp)
-	var i: I64 = 0
-	for i < tmp.len {
-		GrowExpansionInPlace(var acc, tmp.data[i])
-		i += 1
+	if p.lo == 0.0 {
+		let prod = TwoProduct(p.hi, b)
+		if prod.lo != 0.0 {
+			GrowExpansionInPlace(var acc, prod.lo)
+		}
+		if prod.hi != 0.0 {
+			GrowExpansionInPlace(var acc, prod.hi)
+		}
+		return
+	}
+	let p0 = TwoProduct(p.lo, b)
+	if p0.lo != 0.0 {
+		GrowExpansionInPlace(var acc, p0.lo)
+	}
+	let p1 = TwoProduct(p.hi, b)
+	let s1 = TwoSum(p0.hi, p1.lo)
+	if s1.lo != 0.0 {
+		GrowExpansionInPlace(var acc, s1.lo)
+	}
+	let s2 = TwoSum(p1.hi, s1.hi)
+	if s2.lo != 0.0 {
+		GrowExpansionInPlace(var acc, s2.lo)
+	}
+	if s2.hi != 0.0 {
+		GrowExpansionInPlace(var acc, s2.hi)
 	}
 }
 
 @NoGC
 fun SubScaledPair(var acc: ExpBuf, p: PairF64, b: F64) {
-	var tmp = ExpBuf.New()
-	ScalePairInto(p, b, var tmp)
-	var i: I64 = 0
-	for i < tmp.len {
-		GrowExpansionInPlace(var acc, -tmp.data[i])
-		i += 1
+	if p.lo == 0.0 {
+		let prod = TwoProduct(p.hi, b)
+		if prod.lo != 0.0 {
+			GrowExpansionInPlace(var acc, -prod.lo)
+		}
+		if prod.hi != 0.0 {
+			GrowExpansionInPlace(var acc, -prod.hi)
+		}
+		return
+	}
+	let p0 = TwoProduct(p.lo, b)
+	if p0.lo != 0.0 {
+		GrowExpansionInPlace(var acc, -p0.lo)
+	}
+	let p1 = TwoProduct(p.hi, b)
+	let s1 = TwoSum(p0.hi, p1.lo)
+	if s1.lo != 0.0 {
+		GrowExpansionInPlace(var acc, -s1.lo)
+	}
+	let s2 = TwoSum(p1.hi, s1.hi)
+	if s2.lo != 0.0 {
+		GrowExpansionInPlace(var acc, -s2.lo)
+	}
+	if s2.hi != 0.0 {
+		GrowExpansionInPlace(var acc, -s2.hi)
 	}
 }
 
 @NoGC
-fun Orient2DExact(a: Coord, b: Coord, c: Coord) -> F64 {
-	let acx = TwoDiff(a.x, c.x)
-	let bcx = TwoDiff(b.x, c.x)
-	let acy = TwoDiff(a.y, c.y)
-	let bcy = TwoDiff(b.y, c.y)
-
+fun Orient2DExactGeneral(acx: PairF64, bcx: PairF64, acy: PairF64, bcy: PairF64) -> F64 {
 	var acc = ExpBuf.New()
 	ScalePairInto(acx, bcy.hi, var acc)
 	if bcy.lo != 0.0 {
@@ -206,6 +239,39 @@ fun Orient2DExact(a: Coord, b: Coord, c: Coord) -> F64 {
 		i -= 1
 	}
 	0.0
+}
+
+@NoGC
+fun Orient2DExact(a: Coord, b: Coord, c: Coord) -> F64 {
+	let acx = TwoDiff(a.x, c.x)
+	let bcx = TwoDiff(b.x, c.x)
+	let acy = TwoDiff(a.y, c.y)
+	let bcy = TwoDiff(b.y, c.y)
+
+	// Fast exact path: when all 4 coordinate differences are exact floats,
+	// compute the exact 4-limb Shewchuk expansion `TwoProduct(acx, bcy) - TwoProduct(acy, bcx)`
+	// directly in registers via unrolled GrowExpansion (Theorem 12).
+	if acx.lo == 0.0 && bcx.lo == 0.0 && acy.lo == 0.0 && bcy.lo == 0.0 {
+		let p1 = TwoProduct(acx.hi, bcy.hi)
+		let p2 = TwoProduct(acy.hi, bcx.hi)
+		let s1 = TwoSum(-p2.lo, p1.lo)
+		let s2 = TwoSum(s1.hi, p1.hi)
+		let t1 = TwoSum(-p2.hi, s1.lo)
+		let t2 = TwoSum(t1.hi, s2.lo)
+		let t3 = TwoSum(t2.hi, s2.hi)
+		if t3.hi != 0.0 {
+			return t3.hi
+		}
+		if t3.lo != 0.0 {
+			return t3.lo
+		}
+		if t2.lo != 0.0 {
+			return t2.lo
+		}
+		return t1.lo
+	}
+
+	Orient2DExactGeneral(acx, bcx, acy, bcy)
 }
 
 /// Adaptive exact 2D orientation determinant `det([a - c, b - c])`.

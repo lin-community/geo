@@ -1,0 +1,434 @@
+//! Best-first Hjaltason-Samet Euclidean & spherical geodesic k-NN search and
+//! admissible geodesic bounding-box lower bounds for `RTree[T]`.
+
+import core.math
+import geo.geom { BBox; Coord }
+import geo.geodesy { DegToRad; EARTH_MEAN_RADIUS_M; HaversineDistance; NormalizeLon; RadToDeg }
+
+const TOPK_INLINE_CAP: I64 = 32
+
+// Stack-resident max-heap tracking the k-th smallest entry key seen so far for safe k-NN pruning.
+struct TopKBound {
+	buf: Array[F64, 32]
+	len: I64
+	k: I64
+	limit: F64
+	enabled: Bool
+}
+
+def TopKBound {
+	@Inline
+	@NoGC
+	fun New(k: I64, initLimit: F64) -> TopKBound {
+		TopKBound{
+			buf: Array.Zero()
+			len: 0
+			k: k
+			limit: initLimit
+			enabled: k > 0 && k <= TOPK_INLINE_CAP
+		}
+	}
+
+	// Records an entry distance key and returns `true` if `self.limit` tightened.
+	@Inline
+	@NoGC
+	fun Offer(var self, key: F64) -> Bool {
+		if !self.enabled {
+			return false
+		}
+		if self.len < self.k {
+			var i = self.len
+			self.len = i + 1
+			for i > 0 {
+				let parent = (i - 1) >> 1
+				let pv = self.buf[parent]
+				if key > pv {
+					self.buf[i] = pv
+					i = parent
+				} else {
+					break
+				}
+			}
+			self.buf[i] = key
+			if self.len == self.k {
+				self.limit = self.buf[0]
+				return true
+			}
+			return false
+		}
+		if key >= self.limit {
+			return false
+		}
+		let n = self.len
+		var i: I64 = 0
+		for true {
+			let left = i * 2 + 1
+			if left >= n {
+				break
+			}
+			var largest = left
+			var largeVal = self.buf[left]
+			let right = left + 1
+			if right < n {
+				let rv = self.buf[right]
+				if rv > largeVal {
+					largest = right
+					largeVal = rv
+				}
+			}
+			if largeVal > key {
+				self.buf[i] = largeVal
+				i = largest
+			} else {
+				break
+			}
+		}
+		self.buf[i] = key
+		self.limit = self.buf[0]
+		true
+	}
+}
+
+@Inline
+@NoGC
+fun HaversineHPre(lon1Deg: F64, lat1Rad: F64, cosLat1: F64, lon2Deg: F64, lat2Deg: F64) -> F64 {
+	let lat2 = DegToRad(lat2Deg)
+	let dLat = lat2 - lat1Rad
+	let rawDLon = lon2Deg - lon1Deg
+	let dLon = if rawDLon >= -180.0 && rawDLon <= 180.0 {
+		DegToRad(rawDLon)
+	} else {
+		DegToRad(NormalizeLon(rawDLon))
+	}
+	let sinHalfLat = math.Sin(dLat * 0.5)
+	let sinHalfLon = math.Sin(dLon * 0.5)
+	let h = sinHalfLat * sinHalfLat + cosLat1 * math.Cos(lat2) * sinHalfLon * sinHalfLon
+	math.Clamp(h, 0.0, 1.0)
+}
+
+@Inline
+@NoGC
+fun HaversineHPointBounded(lon1Deg: F64, lat1Rad: F64, cosLat1: F64, lon2Deg: F64, lat2Deg: F64, limit: F64) -> F64 {
+	let lat2 = DegToRad(lat2Deg)
+	let sinHalfLat = math.Sin((lat2 - lat1Rad) * 0.5)
+	let sLatSq = sinHalfLat * sinHalfLat
+	if sLatSq > limit {
+		return 2.0
+	}
+	let rawDLon = lon2Deg - lon1Deg
+	let dLon = if rawDLon >= -180.0 && rawDLon <= 180.0 {
+		DegToRad(rawDLon)
+	} else {
+		DegToRad(NormalizeLon(rawDLon))
+	}
+	let sinHalfLon = math.Sin(dLon * 0.5)
+	let h = sLatSq + cosLat1 * math.Cos(lat2) * sinHalfLon * sinHalfLon
+	math.Clamp(h, 0.0, 1.0)
+}
+
+@Inline
+@NoGC
+fun HaversineHToMeters(h: F64) -> F64 {
+	if h <= 0.0 {
+		return 0.0
+	}
+	if h >= 1.0 {
+		return EARTH_MEAN_RADIUS_M * math.PI
+	}
+	EARTH_MEAN_RADIUS_M * 2.0 * math.Atan2(math.Sqrt(h), math.Sqrt(1.0 - h))
+}
+
+@Inline
+@NoGC
+fun MaxDLatFromH(h: F64) -> F64 {
+	if h >= 1.0 {
+		return 180.0
+	}
+	if h <= 0.0 {
+		return 1e-7
+	}
+	RadToDeg(2.0 * math.Asin(math.Sqrt(h))) + 1e-7
+}
+
+@Inline
+@NoGC
+fun GeodesicMinHToBBoxPre(target: Coord, latRad: F64, sinLat: F64, cosLat: F64, bbox: BBox) -> F64 {
+	if bbox.IsEmpty() {
+		return 2.0
+	}
+	// Fast path for point entries: 1 h-value calculation (no Sqrt / Atan2).
+	if bbox.minX == bbox.maxX && bbox.minY == bbox.maxY {
+		if target.x == bbox.minX && target.y == bbox.minY {
+			return 0.0
+		}
+		return HaversineHPre(target.x, latRad, cosLat, bbox.minX, bbox.minY)
+	}
+	if bbox.Contains(target) {
+		return 0.0
+	}
+	let clampedLat = math.Clamp(target.y, bbox.minY, bbox.maxY)
+	if target.x >= bbox.minX && target.x <= bbox.maxX {
+		let dLat = DegToRad(clampedLat) - latRad
+		let s = math.Sin(dLat * 0.5)
+		return math.Clamp(s * s, 0.0, 1.0)
+	}
+
+	// Pick the closer bounding meridian considering antimeridian wrap.
+	let dMin = math.Abs(NormalizeLon(target.x - bbox.minX))
+	let dMax = math.Abs(NormalizeLon(target.x - bbox.maxX))
+	let closestLon = if dMin <= dMax { bbox.minX } else { bbox.maxX }
+	let dLonRad = DegToRad(NormalizeLon(target.x - closestLon))
+	let sinHalfLon = math.Sin(dLonRad * 0.5)
+	let sinHalfLonSq = sinHalfLon * sinHalfLon
+
+	// Candidate latitudes along the closest meridian: endpoints + exact spherical critical point.
+	let latMin = DegToRad(bbox.minY)
+	let sMin = math.Sin((latMin - latRad) * 0.5)
+	var best = math.Clamp(sMin * sMin + cosLat * math.Cos(latMin) * sinHalfLonSq, 0.0, 1.0)
+
+	let latMax = DegToRad(bbox.maxY)
+	let sMax = math.Sin((latMax - latRad) * 0.5)
+	let hTop = math.Clamp(sMax * sMax + cosLat * math.Cos(latMax) * sinHalfLonSq, 0.0, 1.0)
+	if hTop < best {
+		best = hTop
+	}
+	let cosDLon = math.Cos(dLonRad)
+	if cosDLon > 1e-12 {
+		let phiStarRad = math.Atan2(sinLat, cosLat * cosDLon)
+		let phiStarDeg = RadToDeg(phiStarRad)
+		if phiStarDeg > bbox.minY && phiStarDeg < bbox.maxY {
+			let sMid = math.Sin((phiStarRad - latRad) * 0.5)
+			let hMid = math.Clamp(sMid * sMid + cosLat * math.Cos(phiStarRad) * sinHalfLonSq, 0.0, 1.0)
+			if hMid < best {
+				best = hMid
+			}
+		}
+	}
+	best
+}
+
+/// Computes the exact minimum spherical Haversine distance in meters from `(lon, lat)` `target`
+/// to a geographic bounding box `[minLon, maxLon] x [minLat, maxLat]`.
+///
+/// Serves as an admissible lower bound for best-first geodesic k-NN and radius queries.
+@NoGC
+pub fun GeodesicMinDistToBBox(target: Coord, bbox: BBox) -> F64 {
+	if bbox.IsEmpty() {
+		return 1e30
+	}
+	if bbox.minX == bbox.maxX && bbox.minY == bbox.maxY {
+		if target.x == bbox.minX && target.y == bbox.minY {
+			return 0.0
+		}
+		return HaversineDistance(target, Coord.FromLonLat(bbox.minX, bbox.minY))
+	}
+	let latRad = DegToRad(math.Clamp(target.y, -90.0, 90.0))
+	HaversineHToMeters(GeodesicMinHToBBoxPre(target, latRad, math.Sin(latRad), math.Cos(latRad), bbox))
+}
+
+def[T] RTree[T] {
+	/// Finds up to `k` nearest entries to `target` in Euclidean space using Hjaltason-Samet
+	/// best-first priority-queue traversal, ordered by ascending distance.
+	pub fun NearestK(self, target: Coord, k: I64) -> List[NearestResult[T]] {
+		if self.root < 0 || k <= 0 {
+			return []
+		}
+		var results = List[NearestResult[T]].WithCapacity(k)
+		var heap = MinHeap.New()
+		var bound = TopKBound.New(k, 1e300)
+		let rootDistSq = self.nodes[self.root].bbox.MinDistSq(target)
+		heap.Push(HeapItem{ distKey: rootDistSq; taggedIdx: self.root })
+
+		for heap.Len() > 0 && results.Len() < k {
+			let top = match heap.Pop() {
+				.Some(v) => v
+				.None => break
+			}
+			if top.taggedIdx < 0 {
+				let eid = -(top.taggedIdx + 1)
+				let entry = self.entries[eid]
+				results.Push(NearestResult[T]{
+					item: entry.item
+					bbox: entry.bbox
+					distSq: top.distKey
+					dist: math.Sqrt(top.distKey)
+				})
+				continue
+			}
+			if top.distKey > bound.limit {
+				continue
+			}
+			let node = self.nodes[top.taggedIdx]
+			if node.childStart >= 0 {
+				var i = node.childStart
+				let end = i + node.childLen
+				if node.isLeaf {
+					for i < end {
+						let dSq = self.entries[i].bbox.MinDistSq(target)
+						if dSq <= bound.limit {
+							_ = bound.Offer(dSq)
+							heap.Push(HeapItem{ distKey: dSq; taggedIdx: -(i + 1) })
+						}
+						i += 1
+					}
+				} else {
+					for i < end {
+						let cid = self.childIds[i]
+						let dSq = self.nodes[cid].bbox.MinDistSq(target)
+						if dSq <= bound.limit {
+							heap.Push(HeapItem{ distKey: dSq; taggedIdx: cid })
+						}
+						i += 1
+					}
+				}
+			} else {
+				match node.dynChildren {
+					.Some(ch) => {
+						var i: I64 = 0
+						if node.isLeaf {
+							for i < ch.Len() {
+								let eid = ch[i]
+								let dSq = self.entries[eid].bbox.MinDistSq(target)
+								if dSq <= bound.limit {
+									_ = bound.Offer(dSq)
+									heap.Push(HeapItem{ distKey: dSq; taggedIdx: -(eid + 1) })
+								}
+								i += 1
+							}
+						} else {
+							for i < ch.Len() {
+								let cid = ch[i]
+								let dSq = self.nodes[cid].bbox.MinDistSq(target)
+								if dSq <= bound.limit {
+									heap.Push(HeapItem{ distKey: dSq; taggedIdx: cid })
+								}
+								i += 1
+							}
+						}
+					}
+					.None => {}
+				}
+			}
+		}
+		results
+	}
+
+	/// Finds up to `k` nearest entries to geographic `(lon, lat)` `target` using exact
+	/// spherical geodesic lower bounds in meters, ordered by ascending Haversine distance.
+	pub fun NearestKGeodesic(self, target: Coord, k: I64) -> List[NearestResult[T]] {
+		if self.root < 0 || k <= 0 {
+			return []
+		}
+		var results = List[NearestResult[T]].WithCapacity(k)
+		let latRad = DegToRad(math.Clamp(target.y, -90.0, 90.0))
+		let sinLat = math.Sin(latRad)
+		let cosLat = math.Cos(latRad)
+		var heap = MinHeap.New()
+		var bound = TopKBound.New(k, 2.0)
+		var maxDLatDeg = 180.0
+		let rootH = GeodesicMinHToBBoxPre(target, latRad, sinLat, cosLat, self.nodes[self.root].bbox)
+		heap.Push(HeapItem{ distKey: rootH; taggedIdx: self.root })
+
+		for heap.Len() > 0 && results.Len() < k {
+			let top = match heap.Pop() {
+				.Some(v) => v
+				.None => break
+			}
+			if top.taggedIdx < 0 {
+				let eid = -(top.taggedIdx + 1)
+				let entry = self.entries[eid]
+				let d = HaversineHToMeters(top.distKey)
+				results.Push(NearestResult[T]{
+					item: entry.item
+					bbox: entry.bbox
+					distSq: d * d
+					dist: d
+				})
+				continue
+			}
+			if top.distKey > bound.limit + 1e-15 {
+				continue
+			}
+			let node = self.nodes[top.taggedIdx]
+			if node.childStart >= 0 {
+				var i = node.childStart
+				let end = i + node.childLen
+				if node.isLeaf {
+					for i < end {
+						let eb = self.entries[i].bbox
+						if eb.minY > target.y + maxDLatDeg || eb.maxY < target.y - maxDLatDeg {
+							i += 1
+							continue
+						}
+						let h = if eb.minX == eb.maxX && eb.minY == eb.maxY {
+							if target.x == eb.minX && target.y == eb.minY {
+								0.0
+							} else {
+								HaversineHPointBounded(target.x, latRad, cosLat, eb.minX, eb.minY, bound.limit)
+							}
+						} else {
+							GeodesicMinHToBBoxPre(target, latRad, sinLat, cosLat, eb)
+						}
+						if h <= bound.limit {
+							if bound.Offer(h) {
+								maxDLatDeg = MaxDLatFromH(bound.limit)
+							}
+							heap.Push(HeapItem{ distKey: h; taggedIdx: -(i + 1) })
+						}
+						i += 1
+					}
+				} else {
+					for i < end {
+						let cid = self.childIds[i]
+						let cb = self.nodes[cid].bbox
+						if cb.minY > target.y + maxDLatDeg || cb.maxY < target.y - maxDLatDeg {
+							i += 1
+							continue
+						}
+						let h = GeodesicMinHToBBoxPre(target, latRad, sinLat, cosLat, cb)
+						if h <= bound.limit + 1e-15 {
+							heap.Push(HeapItem{ distKey: h; taggedIdx: cid })
+						}
+						i += 1
+					}
+				}
+			} else {
+				match node.dynChildren {
+					.Some(ch) => {
+						var i: I64 = 0
+						if node.isLeaf {
+							for i < ch.Len() {
+								let eid = ch[i]
+								let eb = self.entries[eid].bbox
+								if eb.minY <= target.y + maxDLatDeg && eb.maxY >= target.y - maxDLatDeg {
+									let h = GeodesicMinHToBBoxPre(target, latRad, sinLat, cosLat, eb)
+									if h <= bound.limit {
+										if bound.Offer(h) {
+											maxDLatDeg = MaxDLatFromH(bound.limit)
+										}
+										heap.Push(HeapItem{ distKey: h; taggedIdx: -(eid + 1) })
+									}
+								}
+								i += 1
+							}
+						} else {
+							for i < ch.Len() {
+								let cid = ch[i]
+								let cb = self.nodes[cid].bbox
+								if cb.minY <= target.y + maxDLatDeg && cb.maxY >= target.y - maxDLatDeg {
+									let h = GeodesicMinHToBBoxPre(target, latRad, sinLat, cosLat, cb)
+									if h <= bound.limit + 1e-15 {
+										heap.Push(HeapItem{ distKey: h; taggedIdx: cid })
+									}
+								}
+								i += 1
+							}
+						}
+					}
+					.None => {}
+				}
+			}
+		}
+		results
+	}
+}

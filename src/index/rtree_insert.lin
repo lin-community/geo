@@ -1,0 +1,263 @@
+//! Dynamic insertion and Guttman quadratic node-splitting for `RTree[T]`.
+
+import core.math
+import geo.geom { BBox }
+
+def[T] RTree[T] {
+	/// Dynamically inserts a single entry `(bbox, item)` into the R-Tree,
+	/// splitting overflowing nodes with Guttman's quadratic split algorithm.
+	pub fun Insert(var self, bbox: BBox, item: T) {
+		let entryId = self.entries.Len()
+		self.entries.Push(RTreeEntry[T]{ bbox: bbox; item: item })
+
+		if self.root < 0 {
+			var children = List[I64].WithCapacity(self.maxEntries + 1)
+			children.Push(entryId)
+			self.nodes.Push(RTreeNode{
+				bbox: bbox
+				isLeaf: true
+				childStart: -1
+				childLen: 0
+				dynChildren: .Some(children)
+			})
+			self.root = 0
+			return
+		}
+
+		// Descend to best leaf, recording ancestor path.
+		var path = List[I64].WithCapacity(16)
+		var cur = self.root
+		for true {
+			path.Push(cur)
+			let node = self.nodes[cur]
+			if node.isLeaf {
+				break
+			}
+			var bestChild: I64 = -1
+			var bestEnlarge = 1e300
+			var bestArea = 1e300
+			if node.childStart >= 0 {
+				var i = node.childStart
+				let end = i + node.childLen
+				for i < end {
+					let cid = self.childIds[i]
+					let cb = self.nodes[cid].bbox
+					let enl = cb.EnlargementArea(bbox)
+					let area = cb.Area()
+					if bestChild < 0 || enl < bestEnlarge || (enl == bestEnlarge && area < bestArea) {
+						bestEnlarge = enl
+						bestArea = area
+						bestChild = cid
+					}
+					i += 1
+				}
+			} else {
+				match node.dynChildren {
+					.Some(ch) => {
+						var i: I64 = 0
+						for i < ch.Len() {
+							let cid = ch[i]
+							let cb = self.nodes[cid].bbox
+							let enl = cb.EnlargementArea(bbox)
+							let area = cb.Area()
+							if bestChild < 0 || enl < bestEnlarge || (enl == bestEnlarge && area < bestArea) {
+								bestEnlarge = enl
+								bestArea = area
+								bestChild = cid
+							}
+							i += 1
+						}
+					}
+					.None => {}
+				}
+			}
+			cur = bestChild
+		}
+
+		// Insert entry into chosen leaf.
+		let leafId = cur
+		var leafCh = self.EnsureDynChildren(leafId)
+		leafCh.Push(entryId)
+		var leaf = self.nodes[leafId]
+		leaf.bbox = leaf.bbox.Expand(bbox)
+		leaf.dynChildren = .Some(leafCh)
+		self.nodes.Set(leafId, leaf)
+
+		// Propagate splits and bbox expansions back up to root.
+		var splitSibling: I64 = -1
+		var p = path.Len() - 1
+		for p >= 0 {
+			let nid = path[p]
+			if splitSibling >= 0 {
+				var pch = self.EnsureDynChildren(nid)
+				pch.Push(splitSibling)
+				var parent = self.nodes[nid]
+				parent.bbox = parent.bbox.Expand(self.nodes[splitSibling].bbox)
+				parent.dynChildren = .Some(pch)
+				self.nodes.Set(nid, parent)
+				splitSibling = -1
+			}
+
+			let curNode = self.nodes[nid]
+			let chLen = match curNode.dynChildren {
+				.Some(ch) => ch.Len()
+				.None => curNode.childLen
+			}
+			if chLen > self.maxEntries {
+				splitSibling = self.SplitNodeQuadratic(nid)
+			} else {
+				var node = curNode
+				node.bbox = node.bbox.Expand(bbox)
+				self.nodes.Set(nid, node)
+			}
+			p -= 1
+		}
+
+		if splitSibling >= 0 {
+			let oldRoot = self.root
+			var rootChildren = List[I64].WithCapacity(self.maxEntries + 1)
+			rootChildren.Push(oldRoot)
+			rootChildren.Push(splitSibling)
+			let rootBox = self.nodes[oldRoot].bbox.Expand(self.nodes[splitSibling].bbox)
+			let newRootId = self.nodes.Len()
+			self.nodes.Push(RTreeNode{
+				bbox: rootBox
+				isLeaf: false
+				childStart: -1
+				childLen: 0
+				dynChildren: .Some(rootChildren)
+			})
+			self.root = newRootId
+		}
+	}
+
+	fun SplitNodeQuadratic(var self, nodeId: I64) -> I64 {
+		let ch = self.EnsureDynChildren(nodeId)
+		let orig = self.nodes[nodeId]
+		let isLeaf = orig.isLeaf
+		let count = ch.Len()
+
+		// Pick seeds with maximum dead space (union area - area(i) - area(j)).
+		var seedA: I64 = 0
+		var seedB: I64 = 1
+		var worstWaste = -1e300
+		var i: I64 = 0
+		for i < count {
+			let bi = self.ChildBBox(isLeaf, ch[i])
+			let ai = bi.Area()
+			var j = i + 1
+			for j < count {
+				let bj = self.ChildBBox(isLeaf, ch[j])
+				let waste = bi.Expand(bj).Area() - ai - bj.Area()
+				if waste > worstWaste {
+					worstWaste = waste
+					seedA = i
+					seedB = j
+				}
+				j += 1
+			}
+			i += 1
+		}
+
+		var assigned: Array[Bool, 65] = Array.Zero()
+		assigned[seedA] = true
+		assigned[seedB] = true
+
+		var groupA = List[I64].WithCapacity(self.maxEntries + 1)
+		var groupB = List[I64].WithCapacity(self.maxEntries + 1)
+		groupA.Push(ch[seedA])
+		groupB.Push(ch[seedB])
+		var boxA = self.ChildBBox(isLeaf, ch[seedA])
+		var boxB = self.ChildBBox(isLeaf, ch[seedB])
+		var remaining = count - 2
+
+		for remaining > 0 {
+			if groupA.Len() + remaining <= self.minEntries {
+				var k: I64 = 0
+				for k < count {
+					if !assigned[k] {
+						assigned[k] = true
+						groupA.Push(ch[k])
+						boxA = boxA.Expand(self.ChildBBox(isLeaf, ch[k]))
+						remaining -= 1
+					}
+					k += 1
+				}
+				break
+			}
+			if groupB.Len() + remaining <= self.minEntries {
+				var k: I64 = 0
+				for k < count {
+					if !assigned[k] {
+						assigned[k] = true
+						groupB.Push(ch[k])
+						boxB = boxB.Expand(self.ChildBBox(isLeaf, ch[k]))
+						remaining -= 1
+					}
+					k += 1
+				}
+				break
+			}
+
+			var bestIdx: I64 = -1
+			var bestDiff = -1.0
+			var bestToA = true
+			var k: I64 = 0
+			for k < count {
+				if !assigned[k] {
+					let bk = self.ChildBBox(isLeaf, ch[k])
+					let dA = boxA.EnlargementArea(bk)
+					let dB = boxB.EnlargementArea(bk)
+					let diff = math.Abs(dA - dB)
+					if diff > bestDiff {
+						bestDiff = diff
+						bestIdx = k
+						if dA < dB {
+							bestToA = true
+						} else if dB < dA {
+							bestToA = false
+						} else if boxA.Area() < boxB.Area() {
+							bestToA = true
+						} else if boxB.Area() < boxA.Area() {
+							bestToA = false
+						} else {
+							bestToA = groupA.Len() <= groupB.Len()
+						}
+					}
+				}
+				k += 1
+			}
+
+			if bestIdx < 0 {
+				break
+			}
+			assigned[bestIdx] = true
+			let bk = self.ChildBBox(isLeaf, ch[bestIdx])
+			if bestToA {
+				groupA.Push(ch[bestIdx])
+				boxA = boxA.Expand(bk)
+			} else {
+				groupB.Push(ch[bestIdx])
+				boxB = boxB.Expand(bk)
+			}
+			remaining -= 1
+		}
+
+		self.nodes.Set(nodeId, RTreeNode{
+			bbox: boxA
+			isLeaf: isLeaf
+			childStart: -1
+			childLen: 0
+			dynChildren: .Some(groupA)
+		})
+		let siblingId = self.nodes.Len()
+		self.nodes.Push(RTreeNode{
+			bbox: boxB
+			isLeaf: isLeaf
+			childStart: -1
+			childLen: 0
+			dynChildren: .Some(groupB)
+		})
+		siblingId
+	}
+}

@@ -1,8 +1,7 @@
-//! ISO/OGC Well-Known Binary (WKB) 2D parser and serializer supporting little-endian (NDR)
+//! ISO/OGC Well-Known Binary (WKB) 2D parser supporting little-endian (NDR)
 //! and big-endian (XDR) encodings with fail-closed bounds, allocation, and depth checks.
 
 import core.bits
-import core.math
 import core.mem
 import geo.geom {
 	Coord
@@ -30,6 +29,8 @@ const WKB_MULTILINESTRING: U32 = 5u32
 const WKB_MULTIPOLYGON: U32 = 6u32
 const WKB_GEOMETRYCOLLECTION: U32 = 7u32
 
+const F64_EXP_MASK: U64 = 0x7FF0000000000000u64
+
 /// Byte order for ISO/OGC WKB serialization.
 pub enum ByteOrder {
 	/// Network byte order (XDR, byte `0x00`).
@@ -41,19 +42,21 @@ pub enum ByteOrder {
 @Inline
 @NoGC
 fun ReadU64LeAt(data: Slice[U8], off: I64) -> U64 {
-	(data[off] as U64) | ((data[off + 1] as U64) << 8u64) | ((data[off + 2] as U64) << 16u64) |
-		((data[off + 3] as U64) << 24u64) | ((data[off + 4] as U64) << 32u64) |
-		((data[off + 5] as U64) << 40u64) | ((data[off + 6] as U64) << 48u64) |
-		((data[off + 7] as U64) << 56u64)
+	// Read highest offset first so a single bounds check dominates offsets [off .. off + 7].
+	((data[off + 7] as U64) << 56u64) | ((data[off + 6] as U64) << 48u64) |
+		((data[off + 5] as U64) << 40u64) | ((data[off + 4] as U64) << 32u64) |
+		((data[off + 3] as U64) << 24u64) | ((data[off + 2] as U64) << 16u64) |
+		((data[off + 1] as U64) << 8u64) | (data[off] as U64)
 }
 
 @Inline
 @NoGC
 fun ReadU64BeAt(data: Slice[U8], off: I64) -> U64 {
-	((data[off] as U64) << 56u64) | ((data[off + 1] as U64) << 48u64) |
-		((data[off + 2] as U64) << 40u64) | ((data[off + 3] as U64) << 32u64) |
-		((data[off + 4] as U64) << 24u64) | ((data[off + 5] as U64) << 16u64) |
-		((data[off + 6] as U64) << 8u64) | (data[off + 7] as U64)
+	// Read highest offset first so a single bounds check dominates offsets [off .. off + 7].
+	(data[off + 7] as U64) | ((data[off + 6] as U64) << 8u64) |
+		((data[off + 5] as U64) << 16u64) | ((data[off + 4] as U64) << 24u64) |
+		((data[off + 3] as U64) << 32u64) | ((data[off + 2] as U64) << 40u64) |
+		((data[off + 1] as U64) << 48u64) | ((data[off] as U64) << 56u64)
 }
 
 @Inline
@@ -63,13 +66,6 @@ fun BitsToF64(raw: U64) -> F64 {
 	unsafe mem.BitCast[F64, U64](raw)
 }
 
-@Inline
-@NoGC
-fun F64ToBits(v: F64) -> U64 {
-	// SAFETY: `F64` and `U64` are both 8-byte value primitives; every bit pattern is valid for `U64`.
-	unsafe mem.BitCast[U64, F64](v)
-}
-
 struct WkbReader {
 	data: Slice[U8]
 	pos: I64
@@ -77,6 +73,7 @@ struct WkbReader {
 }
 
 def WkbReader {
+	@Inline
 	fun Remaining(self) -> I64 {
 		self.data.Len() - self.pos
 	}
@@ -117,12 +114,11 @@ def WkbReader {
 		} else {
 			ReadU64BeAt(self.data, self.pos)
 		}
-		let v = BitsToF64(raw)
-		if !math.IsFinite(v) {
+		if (raw & F64_EXP_MASK) == F64_EXP_MASK {
 			return .Err(GeoError.At(.InvalidCoordinate, self.pos, "non-finite IEEE-754 float in WKB"))
 		}
 		self.pos += 8
-		.Ok(v)
+		.Ok(BitsToF64(raw))
 	}
 
 	fun ReadCoord(var self, le: Bool) -> Coord ! GeoError {
@@ -144,33 +140,33 @@ def WkbReader {
 		var i: I64 = 0
 		if le {
 			for i < count {
-				let x = BitsToF64(ReadU64LeAt(data, p))
-				if !math.IsFinite(x) {
+				let rx = ReadU64LeAt(data, p)
+				let ry = ReadU64LeAt(data, p + 8)
+				if (rx & F64_EXP_MASK) == F64_EXP_MASK {
 					self.pos = p
 					return .Err(GeoError.At(.InvalidCoordinate, p, "non-finite IEEE-754 float in WKB"))
 				}
-				let y = BitsToF64(ReadU64LeAt(data, p + 8))
-				if !math.IsFinite(y) {
+				if (ry & F64_EXP_MASK) == F64_EXP_MASK {
 					self.pos = p + 8
 					return .Err(GeoError.At(.InvalidCoordinate, p + 8, "non-finite IEEE-754 float in WKB"))
 				}
-				coords.Push(Coord.New(x, y))
+				coords.Push(Coord.New(BitsToF64(rx), BitsToF64(ry)))
 				p += 16
 				i += 1
 			}
 		} else {
 			for i < count {
-				let x = BitsToF64(ReadU64BeAt(data, p))
-				if !math.IsFinite(x) {
+				let rx = ReadU64BeAt(data, p)
+				let ry = ReadU64BeAt(data, p + 8)
+				if (rx & F64_EXP_MASK) == F64_EXP_MASK {
 					self.pos = p
 					return .Err(GeoError.At(.InvalidCoordinate, p, "non-finite IEEE-754 float in WKB"))
 				}
-				let y = BitsToF64(ReadU64BeAt(data, p + 8))
-				if !math.IsFinite(y) {
+				if (ry & F64_EXP_MASK) == F64_EXP_MASK {
 					self.pos = p + 8
 					return .Err(GeoError.At(.InvalidCoordinate, p + 8, "non-finite IEEE-754 float in WKB"))
 				}
-				coords.Push(Coord.New(x, y))
+				coords.Push(Coord.New(BitsToF64(rx), BitsToF64(ry)))
 				p += 16
 				i += 1
 			}
@@ -228,6 +224,9 @@ def WkbReader {
 					self.pos,
 					"WKB polygon exterior ring must be closed with at least 4 points",
 				))
+			}
+			if numRings == 1 {
+				return .Ok(.Polygon(Polygon.New(ext)))
 			}
 			var holes = List[List[Coord]].WithCapacity(numRings - 1)
 			var i: I64 = 1
@@ -366,259 +365,4 @@ pub fun ParseWkbHex(hex: String) -> Geometry ! GeoError {
 		i += 2
 	}
 	ParseWkb(buf.AsSlice())
-}
-
-// --- Serialization ---
-
-fun WkbSize(geom: Geometry) -> I64 {
-	match geom {
-		.Point(_) => 21
-		.LineString(ls) => 9 + ls.coords.Len() * 16
-		.Polygon(p) => {
-			if p.IsEmpty() {
-				9
-			} else {
-				var total = 9 + 4 + p.exterior.Len() * 16
-				var i: I64 = 0
-				for i < p.holes.Len() {
-					total += 4 + p.holes[i].Len() * 16
-					i += 1
-				}
-				total
-			}
-		}
-		.MultiPoint(mp) => 9 + mp.points.Len() * 21
-		.MultiLineString(mls) => {
-			var total: I64 = 9
-			var i: I64 = 0
-			for i < mls.lines.Len() {
-				total += 9 + mls.lines[i].coords.Len() * 16
-				i += 1
-			}
-			total
-		}
-		.MultiPolygon(mp) => {
-			var total: I64 = 9
-			var i: I64 = 0
-			for i < mp.polygons.Len() {
-				total += WkbSize(.Polygon(mp.polygons[i]))
-				i += 1
-			}
-			total
-		}
-		.GeometryCollection(items) => {
-			var total: I64 = 9
-			var i: I64 = 0
-			for i < items.Len() {
-				total += WkbSize(items[i])
-				i += 1
-			}
-			total
-		}
-	}
-}
-
-struct WkbWriter {
-	out: List[U8]
-	buf: Array[U8, 256]
-	pos: I64
-	le: Bool
-}
-
-def WkbWriter {
-	fun New(cap: I64, le: Bool) -> WkbWriter {
-		WkbWriter{
-			out: List[U8].WithCapacity(cap)
-			buf: Array.Zero()
-			pos: 0
-			le: le
-		}
-	}
-
-	@Inline
-	fun Flush(var self) {
-		if self.pos > 0 {
-			self.out.AppendSlice(self.buf.AsSlice()[0..self.pos])
-			self.pos = 0
-		}
-	}
-
-	@Inline
-	fun Ensure(var self, need: I64) {
-		if self.pos + need > 256 {
-			self.Flush()
-		}
-	}
-
-	@Inline
-	fun PutU8(var self, v: U8) {
-		self.Ensure(1)
-		self.buf[self.pos] = v
-		self.pos += 1
-	}
-
-	@Inline
-	fun PutU32(var self, v: U32) {
-		self.Ensure(4)
-		let p = self.pos
-		if self.le {
-			self.buf[p] = (v & 0xFFu32) as U8
-			self.buf[p + 1] = ((v >> 8u32) & 0xFFu32) as U8
-			self.buf[p + 2] = ((v >> 16u32) & 0xFFu32) as U8
-			self.buf[p + 3] = ((v >> 24u32) & 0xFFu32) as U8
-		} else {
-			self.buf[p] = ((v >> 24u32) & 0xFFu32) as U8
-			self.buf[p + 1] = ((v >> 16u32) & 0xFFu32) as U8
-			self.buf[p + 2] = ((v >> 8u32) & 0xFFu32) as U8
-			self.buf[p + 3] = (v & 0xFFu32) as U8
-		}
-		self.pos = p + 4
-	}
-
-	@Inline
-	fun PutU64At(var self, off: I64, v: U64) {
-		if self.le {
-			self.buf[off] = (v & 0xFFu64) as U8
-			self.buf[off + 1] = ((v >> 8u64) & 0xFFu64) as U8
-			self.buf[off + 2] = ((v >> 16u64) & 0xFFu64) as U8
-			self.buf[off + 3] = ((v >> 24u64) & 0xFFu64) as U8
-			self.buf[off + 4] = ((v >> 32u64) & 0xFFu64) as U8
-			self.buf[off + 5] = ((v >> 40u64) & 0xFFu64) as U8
-			self.buf[off + 6] = ((v >> 48u64) & 0xFFu64) as U8
-			self.buf[off + 7] = ((v >> 56u64) & 0xFFu64) as U8
-		} else {
-			self.buf[off] = ((v >> 56u64) & 0xFFu64) as U8
-			self.buf[off + 1] = ((v >> 48u64) & 0xFFu64) as U8
-			self.buf[off + 2] = ((v >> 40u64) & 0xFFu64) as U8
-			self.buf[off + 3] = ((v >> 32u64) & 0xFFu64) as U8
-			self.buf[off + 4] = ((v >> 24u64) & 0xFFu64) as U8
-			self.buf[off + 5] = ((v >> 16u64) & 0xFFu64) as U8
-			self.buf[off + 6] = ((v >> 8u64) & 0xFFu64) as U8
-			self.buf[off + 7] = (v & 0xFFu64) as U8
-		}
-	}
-
-	@Inline
-	fun PutCoord(var self, c: Coord) {
-		self.Ensure(16)
-		let p = self.pos
-		self.PutU64At(p, F64ToBits(c.x))
-		self.PutU64At(p + 8, F64ToBits(c.y))
-		self.pos = p + 16
-	}
-
-	fun PutCoordSeq(var self, coords: Slice[Coord]) {
-		let n = coords.Len()
-		self.PutU32(n as U32)
-		var i: I64 = 0
-		for i < n {
-			self.PutCoord(coords[i])
-			i += 1
-		}
-	}
-
-	fun WriteGeometry(var self, geom: Geometry) {
-		self.PutU8(if self.le {
-			WKB_LITTLE_ENDIAN
-		} else {
-			WKB_BIG_ENDIAN
-		})
-		match geom {
-			.Point(p) => {
-				self.PutU32(WKB_POINT)
-				self.PutCoord(p.coord)
-			}
-			.LineString(ls) => {
-				self.PutU32(WKB_LINESTRING)
-				self.PutCoordSeq(ls.coords.AsSlice())
-			}
-			.Polygon(p) => {
-				self.PutU32(WKB_POLYGON)
-				if p.IsEmpty() {
-					self.PutU32(0u32)
-				} else {
-					self.PutU32((1 + p.holes.Len()) as U32)
-					self.PutCoordSeq(p.exterior.AsSlice())
-					var i: I64 = 0
-					for i < p.holes.Len() {
-						self.PutCoordSeq(p.holes[i].AsSlice())
-						i += 1
-					}
-				}
-			}
-			.MultiPoint(mp) => {
-				self.PutU32(WKB_MULTIPOINT)
-				self.PutU32(mp.points.Len() as U32)
-				var i: I64 = 0
-				for i < mp.points.Len() {
-					self.WriteGeometry(.Point(mp.points[i]))
-					i += 1
-				}
-			}
-			.MultiLineString(mls) => {
-				self.PutU32(WKB_MULTILINESTRING)
-				self.PutU32(mls.lines.Len() as U32)
-				var i: I64 = 0
-				for i < mls.lines.Len() {
-					self.WriteGeometry(.LineString(mls.lines[i]))
-					i += 1
-				}
-			}
-			.MultiPolygon(mp) => {
-				self.PutU32(WKB_MULTIPOLYGON)
-				self.PutU32(mp.polygons.Len() as U32)
-				var i: I64 = 0
-				for i < mp.polygons.Len() {
-					self.WriteGeometry(.Polygon(mp.polygons[i]))
-					i += 1
-				}
-			}
-			.GeometryCollection(items) => {
-				self.PutU32(WKB_GEOMETRYCOLLECTION)
-				self.PutU32(items.Len() as U32)
-				var i: I64 = 0
-				for i < items.Len() {
-					self.WriteGeometry(items[i])
-					i += 1
-				}
-			}
-		}
-	}
-}
-
-/// Serializes a `Geometry` into ISO/OGC 2D WKB bytes using `order`.
-pub fun ToWkb(geom: Geometry, order: ByteOrder) -> List[U8] {
-	let le = match order {
-		.LittleEndian => true
-		.BigEndian => false
-	}
-	var w = WkbWriter.New(WkbSize(geom), le)
-	w.WriteGeometry(geom)
-	w.Flush()
-	w.out
-}
-
-/// Serializes a `Geometry` into little-endian (NDR) WKB bytes.
-pub fun ToWkbLE(geom: Geometry) -> List[U8] {
-	ToWkb(geom, .LittleEndian)
-}
-
-/// Serializes a `Geometry` into big-endian (XDR) WKB bytes.
-pub fun ToWkbBE(geom: Geometry) -> List[U8] {
-	ToWkb(geom, .BigEndian)
-}
-
-/// Serializes a `Geometry` into an uppercase hex WKB string using `order`.
-pub fun ToWkbHex(geom: Geometry, order: ByteOrder) -> String {
-	let hexDigits = "0123456789ABCDEF"
-	let bytes = ToWkb(geom, order)
-	let sb = StringBuilder.WithCapacity(bytes.Len() * 2)
-	var i: I64 = 0
-	for i < bytes.Len() {
-		let b = bytes[i] as I64
-		sb.AppendByte(hexDigits.ByteAt((b >> 4) & 0xF))
-		sb.AppendByte(hexDigits.ByteAt(b & 0xF))
-		i += 1
-	}
-	sb.Build()
 }

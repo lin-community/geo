@@ -1,0 +1,386 @@
+//! Bounding-box window and Euclidean/geodesic radius queries for `RTree[T]`.
+
+import core.math
+import geo.geom { BBox; Coord }
+import geo.geodesy { DegToRad; EARTH_MEAN_RADIUS_M }
+
+@Inline
+@NoGC
+fun BBoxIntersectsRaw(b: BBox, qMinX: F64, qMinY: F64, qMaxX: F64, qMaxY: F64) -> Bool {
+	b.minX <= qMaxX && b.maxX >= qMinX && b.minY <= qMaxY && b.maxY >= qMinY && b.minX <= b.maxX && b.minY <= b.maxY
+}
+
+struct TraversalStack {
+	stk: Array[I64, 64]
+	sp: I64
+	overflow: ?List[I64]
+}
+
+def TraversalStack {
+	@Inline
+	fun WithRoot(root: I64) -> TraversalStack {
+		var s = TraversalStack{ stk: Array.Zero(); sp: 1; overflow: .None }
+		s.stk[0] = root
+		s
+	}
+
+	@Inline
+	fun Push(var self, nid: I64) {
+		if self.sp < 64 {
+			self.stk[self.sp] = nid
+			self.sp += 1
+			return
+		}
+		match self.overflow {
+			.Some(ov) => ov.Push(nid)
+			.None => {
+				var ov = List[I64].WithCapacity(32)
+				ov.Push(nid)
+				self.overflow = .Some(ov)
+			}
+		}
+	}
+
+	@Inline
+	fun Pop(var self) -> I64 {
+		match self.overflow {
+			.Some(ov) => {
+				if ov.Len() > 0 {
+					return ov.Pop() ?? -1
+				}
+			}
+			.None => {}
+		}
+		if self.sp > 0 {
+			self.sp -= 1
+			return self.stk[self.sp]
+		}
+		-1
+	}
+}
+
+def[T] RTree[T] {
+	/// Queries all entries whose bounding boxes intersect `query`.
+	pub fun QueryBBoxEntries(self, query: BBox) -> List[RTreeEntry[T]] {
+		if self.root < 0 || query.IsEmpty() {
+			return []
+		}
+		let qMinX = query.minX
+		let qMinY = query.minY
+		let qMaxX = query.maxX
+		let qMaxY = query.maxY
+		if !BBoxIntersectsRaw(self.nodes[self.root].bbox, qMinX, qMinY, qMaxX, qMaxY) {
+			return []
+		}
+		var results = List[RTreeEntry[T]].WithCapacity(32)
+		var stack = TraversalStack.WithRoot(self.root)
+		for true {
+			let nid = stack.Pop()
+			if nid < 0 {
+				break
+			}
+			let node = self.nodes[nid]
+			if node.childStart >= 0 {
+				var i = node.childStart
+				let end = i + node.childLen
+				if node.isLeaf {
+					for i < end {
+						let entry = self.entries[i]
+						if BBoxIntersectsRaw(entry.bbox, qMinX, qMinY, qMaxX, qMaxY) {
+							results.Push(entry)
+						}
+						i += 1
+					}
+				} else {
+					for i < end {
+						let cid = self.childIds[i]
+						if BBoxIntersectsRaw(self.nodes[cid].bbox, qMinX, qMinY, qMaxX, qMaxY) {
+							stack.Push(cid)
+						}
+						i += 1
+					}
+				}
+			} else {
+				match node.dynChildren {
+					.Some(ch) => {
+						var i: I64 = 0
+						if node.isLeaf {
+							for i < ch.Len() {
+								let entry = self.entries[ch[i]]
+								if BBoxIntersectsRaw(entry.bbox, qMinX, qMinY, qMaxX, qMaxY) {
+									results.Push(entry)
+								}
+								i += 1
+							}
+						} else {
+							for i < ch.Len() {
+								let cid = ch[i]
+								if BBoxIntersectsRaw(self.nodes[cid].bbox, qMinX, qMinY, qMaxX, qMaxY) {
+									stack.Push(cid)
+								}
+								i += 1
+							}
+						}
+					}
+					.None => {}
+				}
+			}
+		}
+		results
+	}
+
+	/// Queries all payloads whose bounding boxes intersect `query`.
+	pub fun QueryBBox(self, query: BBox) -> List[T] {
+		if self.root < 0 || query.IsEmpty() {
+			return []
+		}
+		let qMinX = query.minX
+		let qMinY = query.minY
+		let qMaxX = query.maxX
+		let qMaxY = query.maxY
+		if !BBoxIntersectsRaw(self.nodes[self.root].bbox, qMinX, qMinY, qMaxX, qMaxY) {
+			return []
+		}
+		var out = List[T].WithCapacity(32)
+		var stack = TraversalStack.WithRoot(self.root)
+		for true {
+			let nid = stack.Pop()
+			if nid < 0 {
+				break
+			}
+			let node = self.nodes[nid]
+			if node.childStart >= 0 {
+				var i = node.childStart
+				let end = i + node.childLen
+				if node.isLeaf {
+					for i < end {
+						let entry = self.entries[i]
+						if BBoxIntersectsRaw(entry.bbox, qMinX, qMinY, qMaxX, qMaxY) {
+							out.Push(entry.item)
+						}
+						i += 1
+					}
+				} else {
+					for i < end {
+						let cid = self.childIds[i]
+						if BBoxIntersectsRaw(self.nodes[cid].bbox, qMinX, qMinY, qMaxX, qMaxY) {
+							stack.Push(cid)
+						}
+						i += 1
+					}
+				}
+			} else {
+				match node.dynChildren {
+					.Some(ch) => {
+						var i: I64 = 0
+						if node.isLeaf {
+							for i < ch.Len() {
+								let entry = self.entries[ch[i]]
+								if BBoxIntersectsRaw(entry.bbox, qMinX, qMinY, qMaxX, qMaxY) {
+									out.Push(entry.item)
+								}
+								i += 1
+							}
+						} else {
+							for i < ch.Len() {
+								let cid = ch[i]
+								if BBoxIntersectsRaw(self.nodes[cid].bbox, qMinX, qMinY, qMaxX, qMaxY) {
+									stack.Push(cid)
+								}
+								i += 1
+							}
+						}
+					}
+					.None => {}
+				}
+			}
+		}
+		out
+	}
+
+	/// Finds all entries within Euclidean distance `<= radius` from `center`, sorted by ascending distance.
+	pub fun WithinRadius(self, center: Coord, radius: F64) -> List[NearestResult[T]] {
+		if self.root < 0 || radius < 0.0 {
+			return []
+		}
+		let rSq = radius * radius
+		if self.nodes[self.root].bbox.MinDistSq(center) > rSq {
+			return []
+		}
+		var results = List[NearestResult[T]].WithCapacity(16)
+		var stack = TraversalStack.WithRoot(self.root)
+		for true {
+			let nid = stack.Pop()
+			if nid < 0 {
+				break
+			}
+			let node = self.nodes[nid]
+			if node.childStart >= 0 {
+				var i = node.childStart
+				let end = i + node.childLen
+				if node.isLeaf {
+					for i < end {
+						let entry = self.entries[i]
+						let dSq = entry.bbox.MinDistSq(center)
+						if dSq <= rSq {
+							results.Push(NearestResult[T]{
+								item: entry.item
+								bbox: entry.bbox
+								distSq: dSq
+								dist: math.Sqrt(dSq)
+							})
+						}
+						i += 1
+					}
+				} else {
+					for i < end {
+						let cid = self.childIds[i]
+						if self.nodes[cid].bbox.MinDistSq(center) <= rSq {
+							stack.Push(cid)
+						}
+						i += 1
+					}
+				}
+			} else {
+				match node.dynChildren {
+					.Some(ch) => {
+						var i: I64 = 0
+						if node.isLeaf {
+							for i < ch.Len() {
+								let entry = self.entries[ch[i]]
+								let dSq = entry.bbox.MinDistSq(center)
+								if dSq <= rSq {
+									results.Push(NearestResult[T]{
+										item: entry.item
+										bbox: entry.bbox
+										distSq: dSq
+										dist: math.Sqrt(dSq)
+									})
+								}
+								i += 1
+							}
+						} else {
+							for i < ch.Len() {
+								let cid = ch[i]
+								if self.nodes[cid].bbox.MinDistSq(center) <= rSq {
+									stack.Push(cid)
+								}
+								i += 1
+							}
+						}
+					}
+					.None => {}
+				}
+			}
+		}
+		SortNearestResults[T](var results)
+		results
+	}
+
+	/// Finds all entries within geodesic distance `<= radiusMeters` from `(lon, lat)` `center`,
+	/// sorted by ascending Haversine distance in meters.
+	pub fun WithinRadiusGeodesic(self, center: Coord, radiusMeters: F64) -> List[NearestResult[T]] {
+		if self.root < 0 || radiusMeters < 0.0 {
+			return []
+		}
+		let maxAng = radiusMeters / EARTH_MEAN_RADIUS_M
+		let maxH = if maxAng >= math.PI {
+			1.0
+		} else {
+			let s = math.Sin(maxAng * 0.5)
+			math.Clamp(s * s + 1e-12, 0.0, 1.0)
+		}
+		let maxDLatDeg = MaxDLatFromH(maxH)
+		let latRad = DegToRad(math.Clamp(center.y, -90.0, 90.0))
+		let sinLat = math.Sin(latRad)
+		let cosLat = math.Cos(latRad)
+		if GeodesicMinHToBBoxPre(center, latRad, sinLat, cosLat, self.nodes[self.root].bbox) > maxH {
+			return []
+		}
+		var results = List[NearestResult[T]].WithCapacity(16)
+		var stack = TraversalStack.WithRoot(self.root)
+		for true {
+			let nid = stack.Pop()
+			if nid < 0 {
+				break
+			}
+			let node = self.nodes[nid]
+			if node.childStart >= 0 {
+				var i = node.childStart
+				let end = i + node.childLen
+				if node.isLeaf {
+					for i < end {
+						let entry = self.entries[i]
+						if entry.bbox.minY <= center.y + maxDLatDeg && entry.bbox.maxY >= center.y - maxDLatDeg {
+							let h = GeodesicMinHToBBoxPre(center, latRad, sinLat, cosLat, entry.bbox)
+							if h <= maxH {
+								let d = HaversineHToMeters(h)
+								if d <= radiusMeters {
+									results.Push(NearestResult[T]{
+										item: entry.item
+										bbox: entry.bbox
+										distSq: d * d
+										dist: d
+									})
+								}
+							}
+						}
+						i += 1
+					}
+				} else {
+					for i < end {
+						let cid = self.childIds[i]
+						let cb = self.nodes[cid].bbox
+						if cb.minY <= center.y + maxDLatDeg &&
+								cb.maxY >= center.y - maxDLatDeg &&
+								GeodesicMinHToBBoxPre(center, latRad, sinLat, cosLat, cb) <= maxH {
+							stack.Push(cid)
+						}
+						i += 1
+					}
+				}
+			} else {
+				match node.dynChildren {
+					.Some(ch) => {
+						var i: I64 = 0
+						if node.isLeaf {
+							for i < ch.Len() {
+								let entry = self.entries[ch[i]]
+								if entry.bbox.minY <= center.y + maxDLatDeg &&
+										entry.bbox.maxY >= center.y - maxDLatDeg {
+									let h = GeodesicMinHToBBoxPre(center, latRad, sinLat, cosLat, entry.bbox)
+									if h <= maxH {
+										let d = HaversineHToMeters(h)
+										if d <= radiusMeters {
+											results.Push(NearestResult[T]{
+												item: entry.item
+												bbox: entry.bbox
+												distSq: d * d
+												dist: d
+											})
+										}
+									}
+								}
+								i += 1
+							}
+						} else {
+							for i < ch.Len() {
+								let cid = ch[i]
+								let cb = self.nodes[cid].bbox
+								if cb.minY <= center.y + maxDLatDeg &&
+										cb.maxY >= center.y - maxDLatDeg &&
+										GeodesicMinHToBBoxPre(center, latRad, sinLat, cosLat, cb) <= maxH {
+									stack.Push(cid)
+								}
+								i += 1
+							}
+						}
+					}
+					.None => {}
+				}
+			}
+		}
+		SortNearestResults[T](var results)
+		results
+	}
+}

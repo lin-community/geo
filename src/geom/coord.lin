@@ -1,0 +1,428 @@
+//! Core 2D coordinate and axis-aligned bounding box primitives (`Coord`, `BBox`).
+
+import core.math
+
+/// A 2D coordinate (`x` = easting / longitude, `y` = northing / latitude).
+pub struct Coord {
+	pub x: F64
+	pub y: F64
+}
+
+def Coord {
+	/// Creates a coordinate `(x, y)`.
+	@Inline
+	@NoGC
+	pub fun New(x: F64, y: F64) -> Coord {
+		Coord{ x: x; y: y }
+	}
+
+	/// Creates a geographic coordinate from `(lon, lat)` in decimal degrees.
+	@Inline
+	@NoGC
+	pub fun FromLonLat(lon: F64, lat: F64) -> Coord {
+		Coord{ x: lon; y: lat }
+	}
+
+	/// Returns the longitude (`x`) component.
+	@Inline
+	@NoGC
+	pub fun Lon(self) -> F64 {
+		self.x
+	}
+
+	/// Returns the latitude (`y`) component.
+	@Inline
+	@NoGC
+	pub fun Lat(self) -> F64 {
+		self.y
+	}
+
+	/// Returns `true` if both `x` and `y` are finite IEEE-754 numbers.
+	@Inline
+	@NoGC
+	pub fun IsFinite(self) -> Bool {
+		math.IsFinite(self.x) && math.IsFinite(self.y)
+	}
+
+	/// Returns `true` if both coordinates match within `eps`.
+	@Inline
+	@NoGC
+	pub fun ApproxEq(self, other: Coord, eps: F64) -> Bool {
+		math.Abs(self.x - other.x) <= eps && math.Abs(self.y - other.y) <= eps
+	}
+
+	/// Returns the squared Euclidean distance to `other`.
+	@Inline
+	@NoGC
+	pub fun DistSq(self, other: Coord) -> F64 {
+		let dx = self.x - other.x
+		let dy = self.y - other.y
+		dx * dx + dy * dy
+	}
+
+	/// Returns the Euclidean distance to `other`.
+	@Inline
+	@NoGC
+	pub fun Dist(self, other: Coord) -> F64 {
+		math.Sqrt(self.DistSq(other))
+	}
+
+	/// Vector addition.
+	@Inline
+	@NoGC
+	pub fun Add(self, other: Coord) -> Coord {
+		Coord{ x: self.x + other.x; y: self.y + other.y }
+	}
+
+	/// Vector subtraction (`self - other`).
+	@Inline
+	@NoGC
+	pub fun Sub(self, other: Coord) -> Coord {
+		Coord{ x: self.x - other.x; y: self.y - other.y }
+	}
+
+	/// Scalar multiplication.
+	@Inline
+	@NoGC
+	pub fun Scale(self, factor: F64) -> Coord {
+		Coord{ x: self.x * factor; y: self.y * factor }
+	}
+
+	/// 2D dot product.
+	@Inline
+	@NoGC
+	pub fun Dot(self, other: Coord) -> F64 {
+		self.x * other.x + self.y * other.y
+	}
+
+	/// 2D perpendicular dot product (`self.x * other.y - self.y * other.x`).
+	@Inline
+	@NoGC
+	pub fun Cross(self, other: Coord) -> F64 {
+		self.x * other.y - self.y * other.x
+	}
+}
+
+def Coord: Eq {
+	@Inline
+	@NoGC
+	pub fun Eq(self, other: Coord) -> Bool {
+		self.x == other.x && self.y == other.y
+	}
+}
+
+/// Axis-aligned 2D bounding box (`[minX, maxX] x [minY, maxY]`).
+/// An empty bounding box is represented with `minX > maxX` or `minY > maxY`.
+pub struct BBox {
+	pub minX: F64
+	pub minY: F64
+	pub maxX: F64
+	pub maxY: F64
+}
+
+def BBox {
+	/// Creates a normalized bounding box from corner bounds.
+	@Inline
+	@NoGC
+	pub fun New(minX: F64, minY: F64, maxX: F64, maxY: F64) -> BBox {
+		let loX = if minX <= maxX { minX } else { maxX }
+		let hiX = if minX <= maxX { maxX } else { minX }
+		let loY = if minY <= maxY { minY } else { maxY }
+		let hiY = if minY <= maxY { maxY } else { minY }
+		BBox{
+			minX: loX
+			minY: loY
+			maxX: hiX
+			maxY: hiY
+		}
+	}
+
+	/// Creates a degenerate bounding box enclosing a single coordinate.
+	@Inline
+	@NoGC
+	pub fun FromCoord(c: Coord) -> BBox {
+		BBox{
+			minX: c.x
+			minY: c.y
+			maxX: c.x
+			maxY: c.y
+		}
+	}
+
+	/// Returns an empty bounding box (`min > max`).
+	@Inline
+	@NoGC
+	pub fun Empty() -> BBox {
+		BBox{
+			minX: 1.0
+			minY: 1.0
+			maxX: -1.0
+			maxY: -1.0
+		}
+	}
+
+	/// Computes the bounding box enclosing all coordinates in `coords`, or `.None` if empty.
+	@NoGC
+	pub fun FromCoords(coords: Slice[Coord]) -> ?BBox {
+		let n = coords.Len()
+		if n <= 0 {
+			return .None
+		}
+		var minX = coords[0].x
+		var minY = coords[0].y
+		var maxX = minX
+		var maxY = minY
+		var i: I64 = 1
+		for i < n {
+			let c = coords[i]
+			if c.x < minX {
+				minX = c.x
+			}
+			if c.x > maxX {
+				maxX = c.x
+			}
+			if c.y < minY {
+				minY = c.y
+			}
+			if c.y > maxY {
+				maxY = c.y
+			}
+			i += 1
+		}
+		.Some(BBox{
+			minX: minX
+			minY: minY
+			maxX: maxX
+			maxY: maxY
+		})
+	}
+
+	/// Returns `true` if this bounding box is empty.
+	@Inline
+	@NoGC
+	pub fun IsEmpty(self) -> Bool {
+		self.minX > self.maxX || self.minY > self.maxY
+	}
+
+	/// Returns `true` if all four bounds are finite.
+	@Inline
+	@NoGC
+	pub fun IsFinite(self) -> Bool {
+		math.IsFinite(self.minX) && math.IsFinite(self.minY) && math.IsFinite(self.maxX) && math.IsFinite(self.maxY)
+	}
+
+	/// Returns the width (`maxX - minX`), or `0.0` if empty.
+	@Inline
+	@NoGC
+	pub fun Width(self) -> F64 {
+		if self.IsEmpty() {
+			return 0.0
+		}
+		self.maxX - self.minX
+	}
+
+	/// Returns the height (`maxY - minY`), or `0.0` if empty.
+	@Inline
+	@NoGC
+	pub fun Height(self) -> F64 {
+		if self.IsEmpty() {
+			return 0.0
+		}
+		self.maxY - self.minY
+	}
+
+	/// Returns the center coordinate of the box.
+	@Inline
+	@NoGC
+	pub fun Center(self) -> Coord {
+		Coord{ x: (self.minX + self.maxX) * 0.5; y: (self.minY + self.maxY) * 0.5 }
+	}
+
+	/// Returns the planar area of the box, or `0.0` if empty.
+	@Inline
+	@NoGC
+	pub fun Area(self) -> F64 {
+		if self.IsEmpty() {
+			return 0.0
+		}
+		(self.maxX - self.minX) * (self.maxY - self.minY)
+	}
+
+	/// Returns the half-perimeter `(width + height)` (useful for R-Tree split heuristics).
+	@Inline
+	@NoGC
+	pub fun Margin(self) -> F64 {
+		if self.IsEmpty() {
+			return 0.0
+		}
+		self.maxX - self.minX + (self.maxY - self.minY)
+	}
+
+	/// Returns `true` if this box intersects `other` (including touching edges/corners).
+	@Inline
+	@NoGC
+	pub fun Intersects(self, other: BBox) -> Bool {
+		if self.IsEmpty() || other.IsEmpty() {
+			return false
+		}
+		self.minX <= other.maxX && self.maxX >= other.minX && self.minY <= other.maxY && self.maxY >= other.minY
+	}
+
+	/// Returns `true` if this box contains coordinate `c` (inclusive of boundary).
+	@Inline
+	@NoGC
+	pub fun Contains(self, c: Coord) -> Bool {
+		if self.IsEmpty() {
+			return false
+		}
+		c.x >= self.minX && c.x <= self.maxX && c.y >= self.minY && c.y <= self.maxY
+	}
+
+	/// Returns `true` if this box completely encloses `other` (inclusive of boundary).
+	@Inline
+	@NoGC
+	pub fun ContainsBBox(self, other: BBox) -> Bool {
+		if self.IsEmpty() || other.IsEmpty() {
+			return false
+		}
+		other.minX >= self.minX && other.maxX <= self.maxX && other.minY >= self.minY && other.maxY <= self.maxY
+	}
+
+	/// Returns the smallest bounding box enclosing both `self` and `other`.
+	@Inline
+	@NoGC
+	pub fun Expand(self, other: BBox) -> BBox {
+		if self.IsEmpty() {
+			return other
+		}
+		if other.IsEmpty() {
+			return self
+		}
+		BBox{
+			minX: if self.minX < other.minX {
+				self.minX
+			} else {
+				other.minX
+			}
+			minY: if self.minY < other.minY {
+				self.minY
+			} else {
+				other.minY
+			}
+			maxX: if self.maxX > other.maxX {
+				self.maxX
+			} else {
+				other.maxX
+			}
+			maxY: if self.maxY > other.maxY {
+				self.maxY
+			} else {
+				other.maxY
+			}
+		}
+	}
+
+	/// Returns the smallest bounding box enclosing `self` and coordinate `c`.
+	@Inline
+	@NoGC
+	pub fun ExpandCoord(self, c: Coord) -> BBox {
+		if self.IsEmpty() {
+			return BBox.FromCoord(c)
+		}
+		BBox{
+			minX: if c.x < self.minX { c.x } else { self.minX }
+			minY: if c.y < self.minY { c.y } else { self.minY }
+			maxX: if c.x > self.maxX { c.x } else { self.maxX }
+			maxY: if c.y > self.maxY { c.y } else { self.maxY }
+		}
+	}
+
+	/// Expands all sides outward by `delta` (clamped if `delta < 0`).
+	@Inline
+	@NoGC
+	pub fun ExpandBy(self, delta: F64) -> BBox {
+		if self.IsEmpty() {
+			return self
+		}
+		BBox{
+			minX: self.minX - delta
+			minY: self.minY - delta
+			maxX: self.maxX + delta
+			maxY: self.maxY + delta
+		}
+	}
+
+	/// Returns the overlapping intersection box, or `.None` if disjoint.
+	@Inline
+	@NoGC
+	pub fun Intersection(self, other: BBox) -> ?BBox {
+		if !self.Intersects(other) {
+			return .None
+		}
+		.Some(BBox{
+			minX: if self.minX > other.minX {
+				self.minX
+			} else {
+				other.minX
+			}
+			minY: if self.minY > other.minY {
+				self.minY
+			} else {
+				other.minY
+			}
+			maxX: if self.maxX < other.maxX {
+				self.maxX
+			} else {
+				other.maxX
+			}
+			maxY: if self.maxY < other.maxY {
+				self.maxY
+			} else {
+				other.maxY
+			}
+		})
+	}
+
+	/// Returns the squared Euclidean minimum distance from `p` to this box (`0.0` if inside).
+	@Inline
+	@NoGC
+	pub fun MinDistSq(self, p: Coord) -> F64 {
+		let dx = if p.x < self.minX {
+			self.minX - p.x
+		} else if p.x > self.maxX {
+			p.x - self.maxX
+		} else {
+			0.0
+		}
+		let dy = if p.y < self.minY {
+			self.minY - p.y
+		} else if p.y > self.maxY {
+			p.y - self.maxY
+		} else {
+			0.0
+		}
+		dx * dx + dy * dy
+	}
+
+	/// Returns the Euclidean minimum distance from `p` to this box (`0.0` if inside).
+	@Inline
+	@NoGC
+	pub fun MinDist(self, p: Coord) -> F64 {
+		math.Sqrt(self.MinDistSq(p))
+	}
+
+	/// Returns the area increase needed to enlarge `self` to include `other`.
+	@Inline
+	@NoGC
+	pub fun EnlargementArea(self, other: BBox) -> F64 {
+		self.Expand(other).Area() - self.Area()
+	}
+}
+
+def BBox: Eq {
+	@Inline
+	@NoGC
+	pub fun Eq(self, other: BBox) -> Bool {
+		self.minX == other.minX && self.minY == other.minY && self.maxX == other.maxX && self.maxY == other.maxY
+	}
+}

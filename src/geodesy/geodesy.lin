@@ -60,6 +60,9 @@ pub fun NormalizeLon(lon: F64) -> F64 {
 @Inline
 @NoGC
 pub fun NormalizeBearing(deg: F64) -> F64 {
+	if deg >= 0.0 && deg < 360.0 {
+		return deg
+	}
 	if !math.IsFinite(deg) {
 		return deg
 	}
@@ -249,10 +252,10 @@ pub fun VincentyInverse(a: Coord, b: Coord) -> VincentyResult {
 	}
 
 	let uSq = cosSqAlpha * WGS84_E2_PRIME
-	let bigA = 1.0 + uSq / 16384.0 * (4096.0 + uSq * (-768.0 + uSq * (320.0 - 175.0 * uSq)))
-	let bigB = uSq / 1024.0 * (256.0 + uSq * (-128.0 + uSq * (74.0 - 47.0 * uSq)))
+	let bigA = 1.0 + uSq * 0.00006103515625 * (4096.0 + uSq * (-768.0 + uSq * (320.0 - 175.0 * uSq)))
+	let bigB = uSq * 0.0009765625 * (256.0 + uSq * (-128.0 + uSq * (74.0 - 47.0 * uSq)))
 	let cos2SigmaMSq = cos2SigmaM * cos2SigmaM
-	let deltaSigma = bigB * sinSigma * (cos2SigmaM + bigB * 0.25 * (cosSigma * (-1.0 + 2.0 * cos2SigmaMSq) - bigB / 6.0 * cos2SigmaM * (-3.0 + 4.0 * sinSigma * sinSigma) * (-3.0 + 4.0 * cos2SigmaMSq)))
+	let deltaSigma = bigB * sinSigma * (cos2SigmaM + bigB * 0.25 * (cosSigma * (-1.0 + 2.0 * cos2SigmaMSq) - bigB * 0.16666666666666666 * cos2SigmaM * (-3.0 + 4.0 * sinSigma * sinSigma) * (-3.0 + 4.0 * cos2SigmaMSq)))
 	let s = WGS84_B * bigA * (sigma - deltaSigma)
 
 	// Reuse converged sinLam/cosLam (|lam - lamPrev| < 1e-12 rad) for final azimuths.

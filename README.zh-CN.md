@@ -69,23 +69,25 @@ fun main() {
 lin fmt --check .
 lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
-lin bench --opt speed --samples 5 --time 300ms .
+lin test --no-cache --ubsan -v .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
-Apple Silicon（`aarch64-macos`，`Lin 0.22.0-rc.1`，`--opt speed --samples 5 --time 300ms`）`0.1.1` 与 `0.1.2`（栈上原地 Shewchuk 精确展开、Morton 位交错 Geohash、包围盒前置精确点在多边形判定、精确预分配缓冲 WKB、单调 Haversine `h` 键 R-Tree 球面 k-NN、`@Inline @NoGC` 基础原语）前后对比：
+Apple Silicon（`aarch64-macos`，`Lin 0.22.0`，`--opt speed --time 100ms --samples 3`）`0.1.3` 与 `0.1.4`（STR 扁平连续叶/子 Arena 与内联 Hoare 快排构树、栈驻留 `MinHeap` + `TopKBound` 球面 k-NN 剪枝、寄存器展开 4-limb Shewchuk `Orient2DExact` 快速路径、边界检查前置 WKB 编解码与 IEEE-754 指数掩码有限性校验、快速跳过 PIP）前后对比：
 
-| 基准项 | `0.1.1` 中位数（分配） | `0.1.2` 中位数（分配） | 提速 |
+| 基准项 | `0.1.3` 中位数（分配） | `0.1.4` 中位数（分配） | 变化 |
 | --- | --- | --- | --- |
-| `BenchGeoOrient2DExactCollinear` | `1.9 us`（`590 B / 16a`） | **`235.1 ns`**（**`0 B / 0a`**） | **8.08x**（`16 -> 0` 分配） |
-| `BenchGeoWkbRoundTrip256` | `61.5 us`（`20.1 KB / 12a`） | **`11.6 us`**（**`8.2 KB / 5a`**） | **5.30x**（堆分配减少 `2.45x`） |
-| `BenchGeoPointInPolygon256` | `2.9 us`（`0 B / 0a`） | **`978.9 ns`**（**`0 B / 0a`**） | **2.96x** |
-| `BenchGeoRTreeNearestKGeodesic2000` | `42.0 us`（`7.1 KB / 7a`） | **`17.6 us`**（**`6.2 KB / 5a`**） | **2.39x** |
-| `BenchGeoGeohashEncodeDecode` | `611.9 ns`（`32 B / 1a`） | **`267.7 ns`**（**`16 B / 1a`**） | **2.29x**（堆分配减少 `2.0x`） |
-| `BenchGeoRTreeQueryBBox2000` | `3.0 us`（`5.7 KB / 10a`） | **`1.5 us`**（**`944 B / 4a`**） | **2.00x**（堆分配减少 `6.0x`） |
-| `BenchGeoVincentyInverse` | `966.3 ns`（`0 B / 0a`） | **`822.3 ns`**（**`0 B / 0a`**） | **1.18x** |
-| `BenchGeoRTreeBulkLoad2000` | `1.1 ms`（`178.5 KB / 291a`） | **`1.1 ms`**（**`160.1 KB / 286a`**） | 堆分配减少 `1.11x` |
-| `BenchGeoHaversine1000` | `169.1 us`（`0 B / 0a`） | **`170.2 us`**（**`0 B / 0a`**） | `core.math` 三角函数主导 |
+| `BenchGeoRTreeBulkLoad2000` | `1.3 ms`（`160.1 KB / 286a`） | **`207.8 us`**（**`140.6 KB / 21a`**） | **`-84.6%`**（`6.5x`，分配减少 `13.6x`） |
+| `BenchGeoOrient2DExactCollinear` | `282.1 ns`（`0 B / 0a`） | **`139.8 ns`**（**`0 B / 0a`**） | **`-50.4%`**（`2.02x`） |
+| `BenchGeoRTreeNearestKGeodesic2000` | `20.7 us`（`6.2 KB / 5a`） | **`14.4 us`**（**`677 B / 2a`**） | **`-30.6%`**（堆分配减少 `9.4x`） |
+| `BenchGeoRTreeQueryBBox2000` | `1.8 us`（`947 B / 4a`） | **`1.4 us`**（**`820 B / 3a`**） | **`-22.6%`** |
+| `BenchGeoWkbRoundTrip256` | `14.1 us`（`8.2 KB / 5a`） | **`12.1 us`**（**`8.2 KB / 5a`**） | **`-14.7%`** |
+| `BenchGeoPointInPolygon256` | `1.2 us`（`0 B / 0a`） | **`1.0 us`**（**`0 B / 0a`**） | **`-12.7%`** |
+| `BenchGeoGeohashEncodeDecode` | `288.7 ns`（`16 B / 1a`） | **`265.4 ns`**（**`16 B / 1a`**） | **`-8.1%`** |
+| `BenchGeoVincentyInverse` | `893.3 ns`（`0 B / 0a`） | **`856.7 ns`**（**`0 B / 0a`**） | **`-4.1%`** |
+| `BenchGeoHaversine1000` | `184.0 us`（`0 B / 0a`） | **`178.2 us`**（**`0 B / 0a`**） | **`-3.2%`** |
 
 ## 许可证
 

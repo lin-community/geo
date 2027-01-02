@@ -202,3 +202,25 @@ fun TestConvexHullAndDouglasPeucker(t: ^testing.Test) {
 	t.Equal(waveSimp.coords[0], wave[0])
 	t.Equal(waveSimp.coords[waveSimp.Len() - 1], wave[1999])
 }
+
+@Test
+fun TestOrient2DExactFastAndGeneralFallback(t: ^testing.Test) {
+	// Fast exact 4-limb path (all 4 coordinate diffs exact)
+	let a = Coord.New(0.0, 0.0)
+	let b = Coord.New(1e12, 1e12)
+	let c = Coord.New(2e12, 2e12 + 1e-3)
+	t.Assert(Orient2D(a, b, c) > 0.0)
+	t.Assert(Orient2D(b, a, c) < 0.0)
+
+	// General expansion fallback (coordinate diffs have non-zero rounding tails: 1e-17 - 1.0)
+	// ga=(1e-17,1e-17) -> gb=(0.5+1e-16,0.5) -> gc=(1,1) turns left (CounterClockwise, det > 0).
+	let ga = Coord.New(1e-17, 1e-17)
+	let gb = Coord.New(0.5 + 1e-16, 0.5)
+	let gc = Coord.New(1.0, 1.0)
+	let d1 = Orient2D(ga, gb, gc)
+	let d2 = Orient2D(gb, ga, gc)
+	t.Assert(d1 > 0.0)
+	t.Assert(d2 < 0.0)
+	t.Equal(Orient(ga, gb, gc), .CounterClockwise)
+	t.Equal(Orient(gb, ga, gc), .Clockwise)
+}

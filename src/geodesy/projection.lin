@@ -128,6 +128,9 @@ fun CompactBits30(x: U64) -> U64 {
 	(v | (v >> 16u64)) & 0x3FFFFFFFu64
 }
 
+const INV_360: F64 = 1.0 / 360.0
+const INV_180: F64 = 1.0 / 180.0
+
 /// Encodes a WGS84 `(lon, lat)` coordinate into a Geohash string of length `precision` (`1..=12`).
 pub fun GeohashEncode(coord: Coord, precision: I64) -> String ! GeoError {
 	if precision < 1 || precision > 12 {
@@ -150,7 +153,7 @@ pub fun GeohashEncode(coord: Coord, precision: I64) -> String ! GeoError {
 	var lonQ = if coord.x >= 180.0 {
 		maxLonIdx
 	} else {
-		let q = ((coord.x + 180.0) / 360.0 * lonScale) as I64
+		let q = ((coord.x + 180.0) * INV_360 * lonScale) as I64
 		if q < 0 {
 			0u64
 		} else if q as U64 > maxLonIdx {
@@ -168,7 +171,7 @@ pub fun GeohashEncode(coord: Coord, precision: I64) -> String ! GeoError {
 	var latQ = if coord.y >= 90.0 {
 		maxLatIdx
 	} else {
-		let q = ((coord.y + 90.0) / 180.0 * latScale) as I64
+		let q = ((coord.y + 90.0) * INV_180 * latScale) as I64
 		if q < 0 {
 			0u64
 		} else if q as U64 > maxLatIdx {
@@ -190,13 +193,11 @@ pub fun GeohashEncode(coord: Coord, precision: I64) -> String ! GeoError {
 	}
 
 	var out: Array[U8, 12] = Array.Zero()
-	var shift = (totalBits - 5) as U64
+	var shift = totalBits - 5
 	var idx: I64 = 0
 	for idx < precision {
-		out[idx] = GEOHASH_BASE32_BYTES[((interleaved >> shift) & 31u64) as I64]
-		if shift >= 5u64 {
-			shift -= 5u64
-		}
+		out[idx] = GEOHASH_BASE32_BYTES[((interleaved >> (shift as U64)) & 31u64) as I64]
+		shift -= 5
 		idx += 1
 	}
 	.Ok(String.FromBytes(out.AsSlice()[0..precision]))
@@ -223,12 +224,13 @@ pub fun GeohashDecode(hash: String) -> GeohashBox ! GeoError {
 	let totalBits = n * 5
 	let lonBits = (totalBits + 1) >> 1
 	let latBits = totalBits >> 1
-	let lonQ = if lonBits > latBits {
+	let oddPrec = (n & 1) != 0
+	let lonQ = if oddPrec {
 		CompactBits30(code)
 	} else {
 		CompactBits30(code >> 1u64)
 	}
-	let latQ = if lonBits > latBits {
+	let latQ = if oddPrec {
 		CompactBits30(code >> 1u64)
 	} else {
 		CompactBits30(code)
@@ -242,10 +244,14 @@ pub fun GeohashDecode(hash: String) -> GeohashBox ! GeoError {
 	let maxLat = minLat + latStep
 	let lonErr = lonStep * 0.5
 	let latErr = latStep * 0.5
-	let center = Coord.FromLonLat(minLon + lonErr, minLat + latErr)
 	.Ok(GeohashBox{
-		center: center
-		bbox: BBox.New(minLon, minLat, maxLon, maxLat)
+		center: Coord{ x: minLon + lonErr; y: minLat + latErr }
+		bbox: BBox{
+			minX: minLon
+			minY: minLat
+			maxX: maxLon
+			maxY: maxLat
+		}
 		lonErr: lonErr
 		latErr: latErr
 	})

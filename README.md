@@ -69,23 +69,25 @@ All public APIs are re-exported from the root `geo` facade (`src/geo.lin`) via `
 lin fmt --check .
 lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
-lin bench --opt speed --samples 5 --time 300ms .
+lin test --no-cache --ubsan -v .
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
-Apple Silicon (`aarch64-macos`, `Lin 0.22.0-rc.1`, `--opt speed --samples 5 --time 300ms`) before (`0.1.1`) vs after (`0.1.2` in-place stack Shewchuk expansion, Morton bit-interleaved Geohash, bbox-first exact PIP, exact-sized buffered WKB, monotonic Haversine-`h` R-Tree geodesic k-NN, `@Inline @NoGC` primitives):
+Apple Silicon (`aarch64-macos`, `Lin 0.22.0`, `--opt speed --time 100ms --samples 3`) `0.1.3` vs `0.1.4` (flat STR leaf/child arena + inline Hoare quicksort bulk load, stack-backed `MinHeap` + `TopKBound` geodesic k-NN pruning, unrolled 4-limb Shewchuk `Orient2DExact` fast path, bounds-check-hoisted WKB codec & IEEE-754 exponent-mask finiteness check, fast-skip PIP):
 
-| Benchmark | `0.1.1` Median (allocs) | `0.1.2` Median (allocs) | Speedup |
+| Benchmark | `0.1.3` Median (allocs) | `0.1.4` Median (allocs) | Delta |
 | --- | --- | --- | --- |
-| `BenchGeoOrient2DExactCollinear` | `1.9 us` (`590 B / 16a`) | **`235.1 ns`** (**`0 B / 0a`**) | **8.08x** (`16 -> 0` allocs) |
-| `BenchGeoWkbRoundTrip256` | `61.5 us` (`20.1 KB / 12a`) | **`11.6 us`** (**`8.2 KB / 5a`**) | **5.30x** (`2.45x` less heap) |
-| `BenchGeoPointInPolygon256` | `2.9 us` (`0 B / 0a`) | **`978.9 ns`** (**`0 B / 0a`**) | **2.96x** |
-| `BenchGeoRTreeNearestKGeodesic2000` | `42.0 us` (`7.1 KB / 7a`) | **`17.6 us`** (**`6.2 KB / 5a`**) | **2.39x** |
-| `BenchGeoGeohashEncodeDecode` | `611.9 ns` (`32 B / 1a`) | **`267.7 ns`** (**`16 B / 1a`**) | **2.29x** (`2.0x` less heap) |
-| `BenchGeoRTreeQueryBBox2000` | `3.0 us` (`5.7 KB / 10a`) | **`1.5 us`** (**`944 B / 4a`**) | **2.00x** (`6.0x` less heap) |
-| `BenchGeoVincentyInverse` | `966.3 ns` (`0 B / 0a`) | **`822.3 ns`** (**`0 B / 0a`**) | **1.18x** |
-| `BenchGeoRTreeBulkLoad2000` | `1.1 ms` (`178.5 KB / 291a`) | **`1.1 ms`** (**`160.1 KB / 286a`**) | `1.11x` less heap |
-| `BenchGeoHaversine1000` | `169.1 us` (`0 B / 0a`) | **`170.2 us`** (**`0 B / 0a`**) | `core.math` trig-bound |
+| `BenchGeoRTreeBulkLoad2000` | `1.3 ms` (`160.1 KB / 286a`) | **`207.8 us`** (**`140.6 KB / 21a`**) | **`-84.6%`** (`6.5x`, `13.6x` fewer allocs) |
+| `BenchGeoOrient2DExactCollinear` | `282.1 ns` (`0 B / 0a`) | **`139.8 ns`** (**`0 B / 0a`**) | **`-50.4%`** (`2.02x`) |
+| `BenchGeoRTreeNearestKGeodesic2000` | `20.7 us` (`6.2 KB / 5a`) | **`14.4 us`** (**`677 B / 2a`**) | **`-30.6%`** (`9.4x` less heap) |
+| `BenchGeoRTreeQueryBBox2000` | `1.8 us` (`947 B / 4a`) | **`1.4 us`** (**`820 B / 3a`**) | **`-22.6%`** |
+| `BenchGeoWkbRoundTrip256` | `14.1 us` (`8.2 KB / 5a`) | **`12.1 us`** (**`8.2 KB / 5a`**) | **`-14.7%`** |
+| `BenchGeoPointInPolygon256` | `1.2 us` (`0 B / 0a`) | **`1.0 us`** (**`0 B / 0a`**) | **`-12.7%`** |
+| `BenchGeoGeohashEncodeDecode` | `288.7 ns` (`16 B / 1a`) | **`265.4 ns`** (**`16 B / 1a`**) | **`-8.1%`** |
+| `BenchGeoVincentyInverse` | `893.3 ns` (`0 B / 0a`) | **`856.7 ns`** (**`0 B / 0a`**) | **`-4.1%`** |
+| `BenchGeoHaversine1000` | `184.0 us` (`0 B / 0a`) | **`178.2 us`** (**`0 B / 0a`**) | **`-3.2%`** |
 
 ## License
 

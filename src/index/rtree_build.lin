@@ -1,0 +1,363 @@
+//! Sort-Tile-Recursive (STR) bottom-up bulk loading and Guttman quadratic-split
+//! dynamic insertion for `RTree[T]`.
+
+import core.math
+import geo.geom { BBox }
+
+@Inline
+@NoGC
+fun LessRefX(a: SortRef, b: SortRef) -> Bool {
+	a.keyX < b.keyX || (a.keyX == b.keyX && a.id < b.id)
+}
+
+@Inline
+@NoGC
+fun LessRefY(a: SortRef, b: SortRef) -> Bool {
+	a.keyY < b.keyY || (a.keyY == b.keyY && a.id < b.id)
+}
+
+fun SortRefsByX(var refs: List[SortRef], lo: I64, hi: I64) {
+	if hi - lo <= 1 {
+		return
+	}
+	var loStk: Array[I64, 64] = Array.Zero()
+	var hiStk: Array[I64, 64] = Array.Zero()
+	var sp: I64 = 0
+	var start = lo
+	var end = hi
+
+	for true {
+		if end - start <= 16 {
+			var i = start + 1
+			for i < end {
+				let cur = refs[i]
+				var j = i - 1
+				for j >= start && LessRefX(cur, refs[j]) {
+					refs.Set(j + 1, refs[j])
+					j -= 1
+				}
+				refs.Set(j + 1, cur)
+				i += 1
+			}
+			if sp == 0 {
+				break
+			}
+			sp -= 1
+			start = loStk[sp]
+			end = hiStk[sp]
+			continue
+		}
+
+		let mid = start + ((end - start) >> 1)
+		let last = end - 1
+		if LessRefX(refs[mid], refs[start]) {
+			refs.Swap(start, mid)
+		}
+		if LessRefX(refs[last], refs[start]) {
+			refs.Swap(start, last)
+		}
+		if LessRefX(refs[last], refs[mid]) {
+			refs.Swap(mid, last)
+		}
+		let pivot = refs[mid]
+		var i = start
+		var j = last
+		for true {
+			for LessRefX(refs[i], pivot) {
+				i += 1
+			}
+			for LessRefX(pivot, refs[j]) {
+				j -= 1
+			}
+			if i >= j {
+				break
+			}
+			refs.Swap(i, j)
+			i += 1
+			j -= 1
+		}
+
+		let split = j + 1
+		let leftLen = split - start
+		let rightLen = end - split
+		if leftLen > rightLen {
+			if leftLen > 1 {
+				loStk[sp] = start
+				hiStk[sp] = split
+				sp += 1
+			}
+			start = split
+		} else {
+			if rightLen > 1 {
+				loStk[sp] = split
+				hiStk[sp] = end
+				sp += 1
+			}
+			end = split
+		}
+	}
+}
+
+fun SortRefsByY(var refs: List[SortRef], lo: I64, hi: I64) {
+	if hi - lo <= 1 {
+		return
+	}
+	var loStk: Array[I64, 64] = Array.Zero()
+	var hiStk: Array[I64, 64] = Array.Zero()
+	var sp: I64 = 0
+	var start = lo
+	var end = hi
+
+	for true {
+		if end - start <= 16 {
+			var i = start + 1
+			for i < end {
+				let cur = refs[i]
+				var j = i - 1
+				for j >= start && LessRefY(cur, refs[j]) {
+					refs.Set(j + 1, refs[j])
+					j -= 1
+				}
+				refs.Set(j + 1, cur)
+				i += 1
+			}
+			if sp == 0 {
+				break
+			}
+			sp -= 1
+			start = loStk[sp]
+			end = hiStk[sp]
+			continue
+		}
+
+		let mid = start + ((end - start) >> 1)
+		let last = end - 1
+		if LessRefY(refs[mid], refs[start]) {
+			refs.Swap(start, mid)
+		}
+		if LessRefY(refs[last], refs[start]) {
+			refs.Swap(start, last)
+		}
+		if LessRefY(refs[last], refs[mid]) {
+			refs.Swap(mid, last)
+		}
+		let pivot = refs[mid]
+		var i = start
+		var j = last
+		for true {
+			for LessRefY(refs[i], pivot) {
+				i += 1
+			}
+			for LessRefY(pivot, refs[j]) {
+				j -= 1
+			}
+			if i >= j {
+				break
+			}
+			refs.Swap(i, j)
+			i += 1
+			j -= 1
+		}
+
+		let split = j + 1
+		let leftLen = split - start
+		let rightLen = end - split
+		if leftLen > rightLen {
+			if leftLen > 1 {
+				loStk[sp] = start
+				hiStk[sp] = split
+				sp += 1
+			}
+			start = split
+		} else {
+			if rightLen > 1 {
+				loStk[sp] = split
+				hiStk[sp] = end
+				sp += 1
+			}
+			end = split
+		}
+	}
+}
+
+def[T] RTree[T] {
+	/// Bulk-loads `items` using the Sort-Tile-Recursive (STR) bottom-up packing algorithm
+	/// with default node capacity (`16`).
+	pub fun BulkLoad(items: Slice[RTreeEntry[T]]) -> RTree[T] {
+		RTree[T].BulkLoadWithMaxEntries(items, DEFAULT_MAX_ENTRIES)
+	}
+
+	/// Bulk-loads `items` using the Sort-Tile-Recursive (STR) bottom-up packing algorithm
+	/// with custom node capacity `maxEntries` (clamped to `[4, 64]`).
+	pub fun BulkLoadWithMaxEntries(items: Slice[RTreeEntry[T]], maxEntries: I64) -> RTree[T] {
+		var tree = RTree[T].WithMaxEntries(maxEntries)
+		let n = items.Len()
+		if n == 0 {
+			return tree
+		}
+		let cap = tree.maxEntries
+		let estLeafNodes = (n + cap - 1) / cap
+		let estNodes = estLeafNodes + estLeafNodes / cap + 4
+		tree.nodes = List[RTreeNode].WithCapacity(estNodes)
+		tree.entries = List[RTreeEntry[T]].WithCapacity(n)
+		tree.childIds = List[I64].WithCapacity(estNodes)
+
+		var refs = List[SortRef].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			let b = items[i].bbox
+			refs.Push(SortRef{ id: i; keyX: b.minX + b.maxX; keyY: b.minY + b.maxY })
+			i += 1
+		}
+
+		// Pack leaf level using STR, reordering `entries` into contiguous leaf slices.
+		var levelNodes = tree.PackStrLeafLevel(items, var refs)
+
+		// Pack internal levels bottom-up until a single root remains.
+		for levelNodes.Len() > 1 {
+			var nextRefs = List[SortRef].WithCapacity(levelNodes.Len())
+			var j: I64 = 0
+			for j < levelNodes.Len() {
+				let nid = levelNodes[j]
+				let b = tree.nodes[nid].bbox
+				nextRefs.Push(SortRef{ id: nid; keyX: b.minX + b.maxX; keyY: b.minY + b.maxY })
+				j += 1
+			}
+			levelNodes = tree.PackStrInternalLevel(var nextRefs)
+		}
+		tree.root = levelNodes[0]
+		tree
+	}
+
+	fun MakePackedLeaf(var self, items: Slice[RTreeEntry[T]], refs: Slice[SortRef], start: I64, end: I64) -> I64 {
+		let entryStart = self.entries.Len()
+		var acc = BBox.Empty()
+		var i = start
+		for i < end {
+			let entry = items[refs[i].id]
+			self.entries.Push(entry)
+			acc = acc.Expand(entry.bbox)
+			i += 1
+		}
+		let nid = self.nodes.Len()
+		self.nodes.Push(RTreeNode{
+			bbox: acc
+			isLeaf: true
+			childStart: entryStart
+			childLen: end - start
+			dynChildren: .None
+		})
+		nid
+	}
+
+	fun MakePackedInternal(var self, refs: Slice[SortRef], start: I64, end: I64) -> I64 {
+		let childStart = self.childIds.Len()
+		var acc = BBox.Empty()
+		var i = start
+		for i < end {
+			let cid = refs[i].id
+			self.childIds.Push(cid)
+			acc = acc.Expand(self.nodes[cid].bbox)
+			i += 1
+		}
+		let nid = self.nodes.Len()
+		self.nodes.Push(RTreeNode{
+			bbox: acc
+			isLeaf: false
+			childStart: childStart
+			childLen: end - start
+			dynChildren: .None
+		})
+		nid
+	}
+
+	fun PackStrLeafLevel(var self, items: Slice[RTreeEntry[T]], var refs: List[SortRef]) -> List[I64] {
+		let count = refs.Len()
+		let cap = self.maxEntries
+		if count <= cap {
+			let nid = self.MakePackedLeaf(items, refs.AsSlice(), 0, count)
+			var single = List[I64].WithCapacity(1)
+			single.Push(nid)
+			return single
+		}
+
+		let nodeCount = (count + cap - 1) / cap
+		var sliceCount = math.Ceil(math.Sqrt(nodeCount as F64)) as I64
+		if sliceCount < 1 {
+			sliceCount = 1
+		}
+		let sliceSize = sliceCount * cap
+
+		SortRefsByX(var refs, 0, count)
+
+		var outNodes = List[I64].WithCapacity(nodeCount)
+		var s: I64 = 0
+		for s < count {
+			let sliceEnd = if s + sliceSize < count {
+				s + sliceSize
+			} else {
+				count
+			}
+			SortRefsByY(var refs, s, sliceEnd)
+
+			var pos = s
+			for pos < sliceEnd {
+				let chunkEnd = if pos + cap < sliceEnd {
+					pos + cap
+				} else {
+					sliceEnd
+				}
+				let nid = self.MakePackedLeaf(items, refs.AsSlice(), pos, chunkEnd)
+				outNodes.Push(nid)
+				pos = chunkEnd
+			}
+			s = sliceEnd
+		}
+		outNodes
+	}
+
+	fun PackStrInternalLevel(var self, var refs: List[SortRef]) -> List[I64] {
+		let count = refs.Len()
+		let cap = self.maxEntries
+		if count <= cap {
+			let nid = self.MakePackedInternal(refs.AsSlice(), 0, count)
+			var single = List[I64].WithCapacity(1)
+			single.Push(nid)
+			return single
+		}
+
+		let nodeCount = (count + cap - 1) / cap
+		var sliceCount = math.Ceil(math.Sqrt(nodeCount as F64)) as I64
+		if sliceCount < 1 {
+			sliceCount = 1
+		}
+		let sliceSize = sliceCount * cap
+
+		SortRefsByX(var refs, 0, count)
+
+		var outNodes = List[I64].WithCapacity(nodeCount)
+		var s: I64 = 0
+		for s < count {
+			let sliceEnd = if s + sliceSize < count {
+				s + sliceSize
+			} else {
+				count
+			}
+			SortRefsByY(var refs, s, sliceEnd)
+
+			var pos = s
+			for pos < sliceEnd {
+				let chunkEnd = if pos + cap < sliceEnd {
+					pos + cap
+				} else {
+					sliceEnd
+				}
+				let nid = self.MakePackedInternal(refs.AsSlice(), pos, chunkEnd)
+				outNodes.Push(nid)
+				pos = chunkEnd
+			}
+			s = sliceEnd
+		}
+		outNodes
+	}
+}

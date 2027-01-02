@@ -61,12 +61,19 @@ jobs:
           lin check --deny-warnings --include-tests --target x86_64-linux .
           lin check --deny-warnings --include-tests --target wasm32-wasi .
 
-      - name: Run tests
+      - name: Run tests (default)
         run: lin test --no-cache -v .
+
+      - name: Run tests (opt speed)
+        run: lin test --no-cache --opt speed -v .
 
       - name: Race tests (Linux)
         if: runner.os == 'Linux'
         run: lin test --no-cache --race -v .
+
+      - name: UBSan tests (Linux)
+        if: runner.os == 'Linux'
+        run: lin test --no-cache --ubsan -v .
 
       - name: Pure-Lin boundary scan (Linux)
         if: runner.os == 'Linux'

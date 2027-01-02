@@ -1,0 +1,168 @@
+//! Tagged `Geometry` union and RFC 7946 GeoJSON `Feature` / `FeatureCollection` containers.
+
+import std.json
+
+/// OGC Simple Features / RFC 7946 tagged geometry union.
+pub enum Geometry {
+	Point(Point)
+	LineString(LineString)
+	Polygon(Polygon)
+	MultiPoint(MultiPoint)
+	MultiLineString(MultiLineString)
+	MultiPolygon(MultiPolygon)
+	GeometryCollection(List[Geometry])
+}
+
+def Geometry {
+	/// Returns the canonical OGC/GeoJSON geometry type name.
+	pub fun TypeName(self) -> String {
+		match self {
+			.Point(_) => "Point"
+			.LineString(_) => "LineString"
+			.Polygon(_) => "Polygon"
+			.MultiPoint(_) => "MultiPoint"
+			.MultiLineString(_) => "MultiLineString"
+			.MultiPolygon(_) => "MultiPolygon"
+			.GeometryCollection(_) => "GeometryCollection"
+		}
+	}
+
+	/// Returns `true` if this geometry contains no coordinates.
+	pub fun IsEmpty(self) -> Bool {
+		match self {
+			.Point(_) => false
+			.LineString(ls) => ls.IsEmpty()
+			.Polygon(p) => p.IsEmpty()
+			.MultiPoint(mp) => mp.IsEmpty()
+			.MultiLineString(mls) => mls.IsEmpty()
+			.MultiPolygon(mp) => mp.IsEmpty()
+			.GeometryCollection(items) => {
+				var i: I64 = 0
+				for i < items.Len() {
+					if !items[i].IsEmpty() {
+						return false
+					}
+					i += 1
+				}
+				true
+			}
+		}
+	}
+
+	/// Computes the bounding box enclosing this geometry, or `.None` if empty.
+	pub fun BBox(self) -> ?BBox {
+		match self {
+			.Point(p) => .Some(p.BBox())
+			.LineString(ls) => ls.BBox()
+			.Polygon(p) => p.BBox()
+			.MultiPoint(mp) => mp.BBox()
+			.MultiLineString(mls) => mls.BBox()
+			.MultiPolygon(mp) => mp.BBox()
+			.GeometryCollection(items) => {
+				var acc = BBox.Empty()
+				var i: I64 = 0
+				for i < items.Len() {
+					match items[i].BBox() {
+						.Some(b) => {
+							acc = acc.Expand(b)
+						}
+						.None => {}
+					}
+					i += 1
+				}
+				if acc.IsEmpty() { .None } else { .Some(acc) }
+			}
+		}
+	}
+}
+
+/// An RFC 7946 GeoJSON Feature pairing an optional geometry with arbitrary JSON properties.
+pub struct Feature {
+	pub id: ?String
+	pub geometry: ?Geometry
+	pub properties: Map[String, json.Value]
+	pub bbox: ?BBox
+}
+
+def Feature {
+	/// Creates a `Feature` with a geometry and empty properties map.
+	pub fun New(geometry: ?Geometry) -> Feature {
+		Feature{
+			id: .None
+			geometry: geometry
+			properties: Map[String, json.Value].New()
+			bbox: .None
+		}
+	}
+
+	/// Creates a `Feature` with an explicit identifier, geometry, and properties.
+	pub fun WithProperties(id: ?String, geometry: ?Geometry, properties: Map[String, json.Value]) -> Feature {
+		Feature{
+			id: id
+			geometry: geometry
+			properties: properties
+			bbox: .None
+		}
+	}
+
+	/// Computes the bounding box from the explicit `bbox` or the underlying `geometry`.
+	pub fun ComputeBBox(self) -> ?BBox {
+		match self.bbox {
+			.Some(b) => .Some(b)
+			.None => {
+				match self.geometry {
+					.Some(g) => g.BBox()
+					.None => .None
+				}
+			}
+		}
+	}
+}
+
+/// An RFC 7946 GeoJSON FeatureCollection.
+pub struct FeatureCollection {
+	pub features: List[Feature]
+	pub bbox: ?BBox
+}
+
+def FeatureCollection {
+	/// Creates a `FeatureCollection` from a list of features.
+	pub fun New(features: List[Feature]) -> FeatureCollection {
+		FeatureCollection{ features: features; bbox: .None }
+	}
+
+	/// Creates an empty `FeatureCollection`.
+	pub fun Empty() -> FeatureCollection {
+		FeatureCollection{ features: []; bbox: .None }
+	}
+
+	/// Returns the number of features.
+	pub fun Len(self) -> I64 {
+		self.features.Len()
+	}
+
+	/// Returns `true` if there are no features.
+	pub fun IsEmpty(self) -> Bool {
+		self.features.Len() == 0
+	}
+
+	/// Computes the bounding box enclosing all features, or `.None` if empty.
+	pub fun ComputeBBox(self) -> ?BBox {
+		match self.bbox {
+			.Some(b) => return .Some(b)
+			.None => {}
+		}
+		var acc = BBox.Empty()
+		var i: I64 = 0
+		for i < self.features.Len() {
+			match self.features[i].ComputeBBox() {
+				.Some(b) => {
+					acc = acc.Expand(b)
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		if acc.IsEmpty() { .None } else { .Some(acc) }
+	}
+}

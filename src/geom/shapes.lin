@@ -1,0 +1,270 @@
+//! OGC Simple Features 2D shape types: `Point`, `LineString`, `Polygon`,
+//! `MultiPoint`, `MultiLineString`, and `MultiPolygon`.
+
+/// A 0-dimensional point geometry.
+pub struct Point {
+	pub coord: Coord
+}
+
+def Point {
+	/// Creates a `Point` from `(x, y)`.
+	pub fun New(x: F64, y: F64) -> Point {
+		Point{ coord: Coord.New(x, y) }
+	}
+
+	/// Creates a `Point` from an existing `Coord`.
+	pub fun FromCoord(c: Coord) -> Point {
+		Point{ coord: c }
+	}
+
+	/// Creates a `Point` from `(lon, lat)` in degrees.
+	pub fun FromLonLat(lon: F64, lat: F64) -> Point {
+		Point{ coord: Coord.FromLonLat(lon, lat) }
+	}
+
+	/// Returns the bounding box of this point.
+	pub fun BBox(self) -> BBox {
+		BBox.FromCoord(self.coord)
+	}
+}
+
+def Point: Eq {
+	pub fun Eq(self, other: Point) -> Bool {
+		self.coord == other.coord
+	}
+}
+
+/// A 1-dimensional piecewise-linear curve defined by an ordered sequence of coordinates.
+pub struct LineString {
+	pub coords: List[Coord]
+}
+
+def LineString {
+	/// Creates a `LineString` from a list of coordinates.
+	pub fun New(coords: List[Coord]) -> LineString {
+		LineString{ coords: coords }
+	}
+
+	/// Creates an empty `LineString`.
+	pub fun Empty() -> LineString {
+		LineString{ coords: [] }
+	}
+
+	/// Returns the number of vertices.
+	pub fun Len(self) -> I64 {
+		self.coords.Len()
+	}
+
+	/// Returns `true` if there are no vertices.
+	pub fun IsEmpty(self) -> Bool {
+		self.coords.Len() == 0
+	}
+
+	/// Returns `true` if the line has at least 4 coordinates and its first and last vertices coincide.
+	pub fun IsClosed(self) -> Bool {
+		let n = self.coords.Len()
+		n >= 4 && self.coords[0] == self.coords[n - 1]
+	}
+
+	/// Returns the bounding box of this line string, or `.None` if empty.
+	pub fun BBox(self) -> ?BBox {
+		BBox.FromCoords(self.coords.AsSlice())
+	}
+
+	/// Returns the Euclidean planar length of this line string.
+	pub fun Length(self) -> F64 {
+		let n = self.coords.Len()
+		if n < 2 {
+			return 0.0
+		}
+		var total = 0.0
+		var i: I64 = 1
+		for i < n {
+			total += self.coords[i - 1].Dist(self.coords[i])
+			i += 1
+		}
+		total
+	}
+}
+
+/// A 2-dimensional planar polygon with an exterior linear ring and zero or more interior holes.
+pub struct Polygon {
+	pub exterior: List[Coord]
+	pub holes: List[List[Coord]]
+}
+
+def Polygon {
+	/// Creates a `Polygon` with an exterior ring and no holes.
+	pub fun New(exterior: List[Coord]) -> Polygon {
+		Polygon{ exterior: exterior; holes: [] }
+	}
+
+	/// Creates a `Polygon` with an exterior ring and interior holes.
+	pub fun WithHoles(exterior: List[Coord], holes: List[List[Coord]]) -> Polygon {
+		Polygon{ exterior: exterior; holes: holes }
+	}
+
+	/// Creates an empty `Polygon`.
+	pub fun Empty() -> Polygon {
+		Polygon{ exterior: []; holes: [] }
+	}
+
+	/// Returns `true` if the exterior ring is empty.
+	pub fun IsEmpty(self) -> Bool {
+		self.exterior.Len() == 0
+	}
+
+	/// Returns the number of interior holes.
+	pub fun HoleCount(self) -> I64 {
+		self.holes.Len()
+	}
+
+	/// Returns the bounding box of the polygon, or `.None` if empty.
+	pub fun BBox(self) -> ?BBox {
+		var acc = BBox.Empty()
+		match BBox.FromCoords(self.exterior.AsSlice()) {
+			.Some(b) => {
+				acc = acc.Expand(b)
+			}
+			.None => {}
+		}
+		var i: I64 = 0
+		for i < self.holes.Len() {
+			match BBox.FromCoords(self.holes[i].AsSlice()) {
+				.Some(b) => {
+					acc = acc.Expand(b)
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		if acc.IsEmpty() { .None } else { .Some(acc) }
+	}
+}
+
+/// A homogeneous collection of `Point` geometries.
+pub struct MultiPoint {
+	pub points: List[Point]
+}
+
+def MultiPoint {
+	/// Creates a `MultiPoint`.
+	pub fun New(points: List[Point]) -> MultiPoint {
+		MultiPoint{ points: points }
+	}
+
+	/// Creates an empty `MultiPoint`.
+	pub fun Empty() -> MultiPoint {
+		MultiPoint{ points: [] }
+	}
+
+	/// Returns the number of points.
+	pub fun Len(self) -> I64 {
+		self.points.Len()
+	}
+
+	/// Returns `true` if empty.
+	pub fun IsEmpty(self) -> Bool {
+		self.points.Len() == 0
+	}
+
+	/// Returns the enclosing bounding box, or `.None` if empty.
+	pub fun BBox(self) -> ?BBox {
+		if self.points.Len() == 0 {
+			return .None
+		}
+		var acc = self.points[0].BBox()
+		var i: I64 = 1
+		for i < self.points.Len() {
+			acc = acc.ExpandCoord(self.points[i].coord)
+			i += 1
+		}
+		.Some(acc)
+	}
+}
+
+/// A homogeneous collection of `LineString` geometries.
+pub struct MultiLineString {
+	pub lines: List[LineString]
+}
+
+def MultiLineString {
+	/// Creates a `MultiLineString`.
+	pub fun New(lines: List[LineString]) -> MultiLineString {
+		MultiLineString{ lines: lines }
+	}
+
+	/// Creates an empty `MultiLineString`.
+	pub fun Empty() -> MultiLineString {
+		MultiLineString{ lines: [] }
+	}
+
+	/// Returns the number of line strings.
+	pub fun Len(self) -> I64 {
+		self.lines.Len()
+	}
+
+	/// Returns `true` if empty.
+	pub fun IsEmpty(self) -> Bool {
+		self.lines.Len() == 0
+	}
+
+	/// Returns the enclosing bounding box, or `.None` if all constituent lines are empty.
+	pub fun BBox(self) -> ?BBox {
+		var acc = BBox.Empty()
+		var i: I64 = 0
+		for i < self.lines.Len() {
+			match self.lines[i].BBox() {
+				.Some(b) => {
+					acc = acc.Expand(b)
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		if acc.IsEmpty() { .None } else { .Some(acc) }
+	}
+}
+
+/// A homogeneous collection of `Polygon` geometries.
+pub struct MultiPolygon {
+	pub polygons: List[Polygon]
+}
+
+def MultiPolygon {
+	/// Creates a `MultiPolygon`.
+	pub fun New(polygons: List[Polygon]) -> MultiPolygon {
+		MultiPolygon{ polygons: polygons }
+	}
+
+	/// Creates an empty `MultiPolygon`.
+	pub fun Empty() -> MultiPolygon {
+		MultiPolygon{ polygons: [] }
+	}
+
+	/// Returns the number of polygons.
+	pub fun Len(self) -> I64 {
+		self.polygons.Len()
+	}
+
+	/// Returns `true` if empty.
+	pub fun IsEmpty(self) -> Bool {
+		self.polygons.Len() == 0
+	}
+
+	/// Returns the enclosing bounding box, or `.None` if all constituent polygons are empty.
+	pub fun BBox(self) -> ?BBox {
+		var acc = BBox.Empty()
+		var i: I64 = 0
+		for i < self.polygons.Len() {
+			match self.polygons[i].BBox() {
+				.Some(b) => {
+					acc = acc.Expand(b)
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		if acc.IsEmpty() { .None } else { .Some(acc) }
+	}
+}

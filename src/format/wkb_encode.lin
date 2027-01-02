@@ -1,0 +1,313 @@
+//! ISO/OGC Well-Known Binary (WKB) 2D serializer supporting little-endian (NDR),
+//! big-endian (XDR), and uppercase hex encodings with exact-sized pre-allocation.
+
+import core.mem
+import geo.geom { Coord; Geometry }
+
+const WKB_BUF_CAP: I64 = 256
+
+const HEX_UPPER_BYTES: Array[U8, 16] = [
+	b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'B', b'C', b'D', b'E', b'F',
+]
+
+@Inline
+@NoGC
+fun F64ToBits(v: F64) -> U64 {
+	// SAFETY: `F64` and `U64` are both 8-byte value primitives; every bit pattern is valid for `U64`.
+	unsafe mem.BitCast[U64, F64](v)
+}
+
+fun WkbSize(geom: Geometry) -> I64 {
+	match geom {
+		.Point(_) => 21
+		.LineString(ls) => 9 + ls.coords.Len() * 16
+		.Polygon(p) => {
+			if p.IsEmpty() {
+				9
+			} else {
+				var total = 9 + 4 + p.exterior.Len() * 16
+				var i: I64 = 0
+				for i < p.holes.Len() {
+					total += 4 + p.holes[i].Len() * 16
+					i += 1
+				}
+				total
+			}
+		}
+		.MultiPoint(mp) => 9 + mp.points.Len() * 21
+		.MultiLineString(mls) => {
+			var total: I64 = 9
+			var i: I64 = 0
+			for i < mls.lines.Len() {
+				total += 9 + mls.lines[i].coords.Len() * 16
+				i += 1
+			}
+			total
+		}
+		.MultiPolygon(mp) => {
+			var total: I64 = 9
+			var i: I64 = 0
+			for i < mp.polygons.Len() {
+				total += WkbSize(.Polygon(mp.polygons[i]))
+				i += 1
+			}
+			total
+		}
+		.GeometryCollection(items) => {
+			var total: I64 = 9
+			var i: I64 = 0
+			for i < items.Len() {
+				total += WkbSize(items[i])
+				i += 1
+			}
+			total
+		}
+	}
+}
+
+struct WkbWriter {
+	out: List[U8]
+	buf: Array[U8, 256]
+	pos: I64
+	le: Bool
+}
+
+def WkbWriter {
+	@Inline
+	fun Flush(var self) {
+		if self.pos > 0 {
+			self.out.AppendSlice(self.buf.AsSlice()[0..self.pos])
+			self.pos = 0
+		}
+	}
+
+	@Inline
+	fun Ensure(var self, need: I64) {
+		if self.pos + need > WKB_BUF_CAP {
+			self.Flush()
+		}
+	}
+
+	@Inline
+	fun PutU8(var self, v: U8) {
+		self.Ensure(1)
+		self.buf[self.pos] = v
+		self.pos += 1
+	}
+
+	@Inline
+	fun PutU32(var self, v: U32) {
+		self.Ensure(4)
+		let p = self.pos
+		if self.le {
+			self.buf[p] = (v & 0xFFu32) as U8
+			self.buf[p + 1] = ((v >> 8u32) & 0xFFu32) as U8
+			self.buf[p + 2] = ((v >> 16u32) & 0xFFu32) as U8
+			self.buf[p + 3] = ((v >> 24u32) & 0xFFu32) as U8
+		} else {
+			self.buf[p] = ((v >> 24u32) & 0xFFu32) as U8
+			self.buf[p + 1] = ((v >> 16u32) & 0xFFu32) as U8
+			self.buf[p + 2] = ((v >> 8u32) & 0xFFu32) as U8
+			self.buf[p + 3] = (v & 0xFFu32) as U8
+		}
+		self.pos = p + 4
+	}
+
+	@Inline
+	fun PutU64LeAt(var self, off: I64, v: U64) {
+		self.buf[off + 7] = ((v >> 56u64) & 0xFFu64) as U8
+		self.buf[off + 6] = ((v >> 48u64) & 0xFFu64) as U8
+		self.buf[off + 5] = ((v >> 40u64) & 0xFFu64) as U8
+		self.buf[off + 4] = ((v >> 32u64) & 0xFFu64) as U8
+		self.buf[off + 3] = ((v >> 24u64) & 0xFFu64) as U8
+		self.buf[off + 2] = ((v >> 16u64) & 0xFFu64) as U8
+		self.buf[off + 1] = ((v >> 8u64) & 0xFFu64) as U8
+		self.buf[off] = (v & 0xFFu64) as U8
+	}
+
+	@Inline
+	fun PutU64BeAt(var self, off: I64, v: U64) {
+		self.buf[off + 7] = (v & 0xFFu64) as U8
+		self.buf[off + 6] = ((v >> 8u64) & 0xFFu64) as U8
+		self.buf[off + 5] = ((v >> 16u64) & 0xFFu64) as U8
+		self.buf[off + 4] = ((v >> 24u64) & 0xFFu64) as U8
+		self.buf[off + 3] = ((v >> 32u64) & 0xFFu64) as U8
+		self.buf[off + 2] = ((v >> 40u64) & 0xFFu64) as U8
+		self.buf[off + 1] = ((v >> 48u64) & 0xFFu64) as U8
+		self.buf[off] = ((v >> 56u64) & 0xFFu64) as U8
+	}
+
+	@Inline
+	fun PutCoord(var self, c: Coord) {
+		self.Ensure(16)
+		let p = self.pos
+		if self.le {
+			self.PutU64LeAt(p, F64ToBits(c.x))
+			self.PutU64LeAt(p + 8, F64ToBits(c.y))
+		} else {
+			self.PutU64BeAt(p, F64ToBits(c.x))
+			self.PutU64BeAt(p + 8, F64ToBits(c.y))
+		}
+		self.pos = p + 16
+	}
+
+	fun PutCoordSeq(var self, coords: Slice[Coord]) {
+		let n = coords.Len()
+		self.PutU32(n as U32)
+		var i: I64 = 0
+		if self.le {
+			for i < n {
+				let slots = (WKB_BUF_CAP - self.pos) >> 4
+				if slots <= 0 {
+					self.Flush()
+					continue
+				}
+				let rem = n - i
+				let batch = if rem < slots { rem } else { slots }
+				var p = self.pos
+				let end = i + batch
+				for i < end {
+					let c = coords[i]
+					let xb = F64ToBits(c.x)
+					let yb = F64ToBits(c.y)
+					self.PutU64LeAt(p, xb)
+					self.PutU64LeAt(p + 8, yb)
+					p += 16
+					i += 1
+				}
+				self.pos = p
+			}
+		} else {
+			for i < n {
+				let slots = (WKB_BUF_CAP - self.pos) >> 4
+				if slots <= 0 {
+					self.Flush()
+					continue
+				}
+				let rem = n - i
+				let batch = if rem < slots { rem } else { slots }
+				var p = self.pos
+				let end = i + batch
+				for i < end {
+					let c = coords[i]
+					let xb = F64ToBits(c.x)
+					let yb = F64ToBits(c.y)
+					self.PutU64BeAt(p, xb)
+					self.PutU64BeAt(p + 8, yb)
+					p += 16
+					i += 1
+				}
+				self.pos = p
+			}
+		}
+	}
+
+	fun WriteGeometry(var self, geom: Geometry) {
+		self.PutU8(if self.le {
+			WKB_LITTLE_ENDIAN
+		} else {
+			WKB_BIG_ENDIAN
+		})
+		match geom {
+			.Point(p) => {
+				self.PutU32(WKB_POINT)
+				self.PutCoord(p.coord)
+			}
+			.LineString(ls) => {
+				self.PutU32(WKB_LINESTRING)
+				self.PutCoordSeq(ls.coords.AsSlice())
+			}
+			.Polygon(p) => {
+				self.PutU32(WKB_POLYGON)
+				if p.IsEmpty() {
+					self.PutU32(0u32)
+				} else {
+					self.PutU32((1 + p.holes.Len()) as U32)
+					self.PutCoordSeq(p.exterior.AsSlice())
+					var i: I64 = 0
+					for i < p.holes.Len() {
+						self.PutCoordSeq(p.holes[i].AsSlice())
+						i += 1
+					}
+				}
+			}
+			.MultiPoint(mp) => {
+				self.PutU32(WKB_MULTIPOINT)
+				self.PutU32(mp.points.Len() as U32)
+				var i: I64 = 0
+				for i < mp.points.Len() {
+					self.WriteGeometry(.Point(mp.points[i]))
+					i += 1
+				}
+			}
+			.MultiLineString(mls) => {
+				self.PutU32(WKB_MULTILINESTRING)
+				self.PutU32(mls.lines.Len() as U32)
+				var i: I64 = 0
+				for i < mls.lines.Len() {
+					self.WriteGeometry(.LineString(mls.lines[i]))
+					i += 1
+				}
+			}
+			.MultiPolygon(mp) => {
+				self.PutU32(WKB_MULTIPOLYGON)
+				self.PutU32(mp.polygons.Len() as U32)
+				var i: I64 = 0
+				for i < mp.polygons.Len() {
+					self.WriteGeometry(.Polygon(mp.polygons[i]))
+					i += 1
+				}
+			}
+			.GeometryCollection(items) => {
+				self.PutU32(WKB_GEOMETRYCOLLECTION)
+				self.PutU32(items.Len() as U32)
+				var i: I64 = 0
+				for i < items.Len() {
+					self.WriteGeometry(items[i])
+					i += 1
+				}
+			}
+		}
+	}
+}
+
+/// Serializes a `Geometry` into ISO/OGC 2D WKB bytes using `order`.
+pub fun ToWkb(geom: Geometry, order: ByteOrder) -> List[U8] {
+	let le = match order {
+		.LittleEndian => true
+		.BigEndian => false
+	}
+	var w = WkbWriter{
+		out: List[U8].WithCapacity(WkbSize(geom))
+		buf: Array.Zero()
+		pos: 0
+		le: le
+	}
+	w.WriteGeometry(geom)
+	w.Flush()
+	w.out
+}
+
+/// Serializes a `Geometry` into little-endian (NDR) WKB bytes.
+pub fun ToWkbLE(geom: Geometry) -> List[U8] {
+	ToWkb(geom, .LittleEndian)
+}
+
+/// Serializes a `Geometry` into big-endian (XDR) WKB bytes.
+pub fun ToWkbBE(geom: Geometry) -> List[U8] {
+	ToWkb(geom, .BigEndian)
+}
+
+/// Serializes a `Geometry` into an uppercase hex WKB string using `order`.
+pub fun ToWkbHex(geom: Geometry, order: ByteOrder) -> String {
+	let bytes = ToWkb(geom, order)
+	let sb = StringBuilder.WithCapacity(bytes.Len() * 2)
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let b = bytes[i] as I64
+		sb.AppendByte(HEX_UPPER_BYTES[(b >> 4) & 0xF])
+		sb.AppendByte(HEX_UPPER_BYTES[b & 0xF])
+		i += 1
+	}
+	sb.Build()
+}
